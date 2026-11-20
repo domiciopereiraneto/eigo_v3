@@ -334,3 +334,58 @@ def test_new_fields_keep_old_fingerprints(tmp_path):
     assert cfg.fingerprint() == old
     cfg.evaluation.test_seeds = [9]
     assert cfg.fingerprint() != old
+
+
+# ------------------------------------------------- baseline_counts_as_best (default false)
+def _drift_only(tmp_path, **over):
+    # drift vs the baseline is maximal (0) for the baseline itself, so no candidate can beat it
+    return make_cfg(tmp_path, [{"type": "toy_drift"}], objectives__normalization="range", **over)
+
+
+def test_baseline_does_not_compete_by_default(tmp_path):
+    cfg = _drift_only(tmp_path)
+    assert cfg.experiment.baseline_counts_as_best is False
+    s = run_prompt(cfg, "a cat", tmp_path / "r")
+    ev = pd.read_csv(tmp_path / "r" / "evaluations.csv")
+    searched = ev[ev["evaluation"] > 0]
+    assert s["best"]["evaluation"] > 0
+    assert s["best"]["fitness"] == pytest.approx(searched["fitness"].max())
+    assert s["improvement"]["fitness"] < 0  # the search found nothing better than the original
+    h = pd.read_csv(tmp_path / "r" / "history.csv")
+    assert np.isnan(h.loc[0, "best_so_far"]) and np.isnan(ev.loc[0, "best_so_far"])
+    assert np.isfinite(h.loc[1:, "best_so_far"]).all()
+    assert any((tmp_path / "r" / "plots").glob("evolution.png"))
+
+
+def test_baseline_can_compete_when_enabled(tmp_path):
+    s = run_prompt(_drift_only(tmp_path, experiment__baseline_counts_as_best=True), "a cat", tmp_path / "r")
+    assert s["best"]["evaluation"] == 0 and s["improvement"]["fitness"] == 0.0
+
+
+def test_resume_refuses_a_changed_baseline_rule(tmp_path):
+    old = _drift_only(tmp_path, experiment__baseline_counts_as_best=True, budget__max_evaluations=12)
+    run_prompt(old, "a cat", tmp_path / "r")
+    with pytest.raises(RuntimeError, match="baseline_counts_as_best: true"):
+        run_prompt(_drift_only(tmp_path), "a cat", tmp_path / "r")
+    # checkpoints written before the flag was stored: the run's config.yaml tells
+    import torch
+    ck = torch.load(tmp_path / "r" / "checkpoint.pt", weights_only=False)
+    ck.pop("baseline_counts_as_best")
+    torch.save(ck, tmp_path / "r" / "checkpoint.pt")
+    with pytest.raises(RuntimeError, match="baseline_counts_as_best: true"):
+        run_prompt(_drift_only(tmp_path), "a cat", tmp_path / "r")
+    s = run_prompt(_drift_only(tmp_path, experiment__baseline_counts_as_best=True), "a cat", tmp_path / "r")
+    assert s["evaluations"] == 36  # resumed with the original rule
+
+
+def test_batch_refuses_mixed_baseline_rules(tmp_path):
+    prompts = tmp_path / "p.txt"
+    prompts.write_text("a cat\na dog\n")
+    old = make_cfg(tmp_path, experiment__baseline_counts_as_best=True)
+    old.dataset.name, old.dataset.path = "file", str(prompts)
+    run_batch(old, tmp_path / "b", report=False)
+    new = make_cfg(tmp_path)
+    new.dataset.name, new.dataset.path = "file", str(prompts)
+    with pytest.raises(ValueError, match="baseline_counts_as_best: true"):
+        run_batch(new, tmp_path / "b", report=False)
+    assert len(run_batch(old, tmp_path / "b", report=False)) == 2  # same rule: all skipped

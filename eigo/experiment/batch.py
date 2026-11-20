@@ -21,7 +21,7 @@ from ..config import Config
 from ..utils import read_json, slugify, to_jsonable, write_json
 from .datasets import load_prompts
 from .calibration import calibrate
-from .runner import Context, PromptRun, run_config, run_dirs
+from .runner import Context, PromptRun, run_config, run_dirs, saved_baseline_counts
 
 
 def prompt_dir(batch_dir: Path, item: Dict) -> Path:
@@ -36,6 +36,18 @@ def is_complete(run_dir: Path, cfg: Config) -> bool:
     return s.get("fingerprint") == cfg.fingerprint() and s.get("budget") == to_jsonable(cfg.budget.__dict__)
 
 
+def check_consistent_baseline_rule(batch_dir: Path, cfg: Config) -> None:
+    """All runs of a batch must define "best" the same way (baseline_counts_as_best)."""
+    current = bool(cfg.experiment.baseline_counts_as_best)
+    for d in sorted((Path(batch_dir) / "prompts").glob("*")):
+        stored = saved_baseline_counts(d)
+        if stored is not None and stored != current:
+            raise ValueError(
+                f"{d} was run with experiment.baseline_counts_as_best: {str(stored).lower()} (the default before "
+                f"eigo 2.1 was true), but the config now gives {str(current).lower()}. Set it explicitly to "
+                f"{str(stored).lower()} to continue this batch, or use a new output directory.")
+
+
 def run_batch(cfg: Config, batch_dir, items: Optional[List[Dict]] = None, ctx: Optional[Context] = None,
               shard: Optional[Tuple[int, int]] = None, report: bool = True) -> List[Dict]:
     batch_dir = Path(batch_dir)
@@ -46,6 +58,7 @@ def run_batch(cfg: Config, batch_dir, items: Optional[List[Dict]] = None, ctx: O
     if shard is not None:
         k, n = shard
         items = [it for i, it in enumerate(items) if i % n == k]
+    check_consistent_baseline_rule(batch_dir, cfg)
     cfg.save(batch_dir / "config.yaml")
     write_json(batch_dir / "prompts.json", items)
     n_runs = max(1, int(cfg.experiment.n_runs))

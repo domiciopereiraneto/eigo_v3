@@ -35,8 +35,12 @@ experiment:
   checkpoint_every: 1            # generations between checkpoints (int >= 0; 0 = only at start/end)
   resume: true                   # true: re-running continues from checkpoint.pt / skips finished prompts
                                  # false: ignore existing checkpoints and start over
-  baseline_counts_as_best: true  # true: the unmodified prompt can be returned as the best solution
-                                 # false: the best is always a searched candidate
+  baseline_counts_as_best: false # false (default): the best is always a searched candidate, so best_* and
+                                 #   improvement_* measure what the search found (improvement < 0 = it found
+                                 #   nothing better than the original); the baseline is still reported apart
+                                 # true: the unmodified prompt also competes, so best >= baseline (improvement
+                                 #   >= 0; a prompt where nothing beat it counts as not improved). Default
+                                 #   before eigo 2.1; set it explicitly to resume or extend older runs
   n_runs: 1                      # independent optimiser runs per prompt (seeds optimizer.seed + r). Run 0 is
                                  #   stored as usual, run r >= 1 in "<prompt dir>__runXX"; reports average the
                                  #   runs of a prompt before aggregating over prompts (needed for the

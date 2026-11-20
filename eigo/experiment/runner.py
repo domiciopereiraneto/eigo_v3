@@ -170,7 +170,7 @@ class PromptRun:
                     self.best["seeds"] = [int(v) for v in seeds[i]]
                 improved_idx = i
             row = {"evaluation": self.evaluations, "generation": generation, "fitness": f,
-                   **{k: float(batch.raw[k][i]) for k in names}, "best_so_far": self.best["fitness"]}
+                   **{k: float(batch.raw[k][i]) for k in names}, "best_so_far": self._best_so_far()}
             if seeds is not None:
                 row["noise_seeds"] = " ".join(str(int(v)) for v in seeds[i])
             self.eval_rows.append(row)
@@ -188,17 +188,24 @@ class PromptRun:
         row = {"generation": generation, "evaluations": self.evaluations, "elapsed_s": self.elapsed(),
                "n_candidates": len(f), "fitness_best": float(f.max()), "fitness_mean": float(f.mean()),
                "fitness_std": float(f.std(ddof=1)) if len(f) > 1 else 0.0, "fitness_min": float(f.min()), "fitness_max": float(f.max()),
-               "best_so_far": self.best["fitness"]}
+               "best_so_far": self._best_so_far()}
         for k in names:
             row[f"{k}_gen_best"] = float(batch.raw[k][gi])
             row[f"{k}_gen_mean"] = float(batch.raw[k].mean())
-            row[f"{k}_best_so_far"] = self.best["scores"][k]
+            row[f"{k}_best_so_far"] = self._best_so_far(k)
         row.update(time_generate_s=batch.time_generate, time_score_s=batch.time_score, time_optimizer_s=t_opt)
         row.update({f"opt_{k}": v for k, v in opt_info.items()})
         self.history.append(row)
         self.timing["generate_s"] += batch.time_generate
         self.timing["score_s"] += batch.time_score
         self.timing["optimizer_s"] += t_opt
+
+    def _best_so_far(self, key: Optional[str] = None) -> float:
+        """Best-so-far fitness (or raw score ``key`` of that individual); NaN while there is
+        no best yet (the baseline row when ``baseline_counts_as_best`` is false)."""
+        if not np.isfinite(self.best["fitness"]):
+            return float("nan")
+        return float(self.best["fitness"] if key is None else self.best["scores"][key])
 
     def elapsed(self) -> float:
         return self._elapsed_before + (time.perf_counter() - self._t_start)
@@ -210,6 +217,7 @@ class PromptRun:
             "optimizer": opt_state, "generation": self.generation, "evaluations": self.evaluations,
             "elapsed": self.elapsed(), "history": self.history, "eval_rows": self.eval_rows,
             "best": self.best, "baseline": self.baseline, "timing": self.timing,
+            "baseline_counts_as_best": bool(self.cfg.experiment.baseline_counts_as_best),
         }, self.out / "checkpoint.pt")
 
     def _try_resume(self, opt) -> bool:
@@ -225,6 +233,13 @@ class PromptRun:
         if ck["fingerprint"] != self.cfg.fingerprint() or ck["prompt"] != self.prompt:
             raise RuntimeError(f"Checkpoint in {self.out} was produced by a different config or prompt. "
                                "Use another output directory or set experiment.resume=false.")
+        stored = ck.get("baseline_counts_as_best", self._previous_counts)
+        current = bool(self.cfg.experiment.baseline_counts_as_best)
+        if stored is not None and bool(stored) != current:
+            raise RuntimeError(
+                f"The checkpoint in {self.out} was made with experiment.baseline_counts_as_best: "
+                f"{str(bool(stored)).lower()} (the default before eigo 2.1 was true). Set it to that value to "
+                "resume, or start over with experiment.resume: false.")
         opt.load_state_dict(ck["optimizer"])
         self.generation, self.evaluations = ck["generation"], ck["evaluations"]
         self._elapsed_before = ck["elapsed"]
@@ -244,7 +259,7 @@ class PromptRun:
             cfg = self.cfg = calibrate(cfg, self.ctx, [self.prompt], self.out / "calibration.json")
         check_test_seeds(cfg)
         suite.configure(cfg.objectives)
-        cfg.save(self.out / "config.yaml")
+        self._previous_counts = saved_baseline_counts(self.out)  # for checkpoints older than 2.1
 
         enc = backend.encode_prompt(self.prompt)
         space = PromptEmbeddingSpace(enc, cfg.search_space, device=backend.device)
@@ -273,7 +288,11 @@ class PromptRun:
         self._t_start = time.perf_counter()
         self.best = {"fitness": -np.inf}
 
-        if not self._try_resume(opt):
+        resumed = self._try_resume(opt)
+        # saved only once the checkpoint (if any) is accepted, so a refused resume leaves the
+        # record of how the run was made untouched
+        cfg.save(self.out / "config.yaml")
+        if not resumed:
             self.log(f"prompt: {self.prompt!r} | dim={space.dim} | optimizer={cfg.optimizer.name}")
             batch = evaluator.evaluate(space.zeros()[None])
             self.baseline = {"fitness": float(batch.fitness[0]),
@@ -422,6 +441,19 @@ class PromptRun:
         self.log(f"done ({stop_reason}): best {self.best['fitness']:.4f} vs baseline "
                  f"{self.baseline['fitness']:.4f} in {total:.1f}s -> {self.out}")
         return summary
+
+
+def saved_baseline_counts(run_dir) -> Optional[bool]:
+    """``experiment.baseline_counts_as_best`` recorded in a run directory's config.yaml."""
+    p = Path(run_dir) / "config.yaml"
+    if not p.exists():
+        return None
+    try:
+        import yaml
+        value = (yaml.safe_load(p.read_text()) or {}).get("experiment", {}).get("baseline_counts_as_best")
+    except Exception:
+        return None
+    return None if value is None else bool(value)
 
 
 def check_test_seeds(cfg: Config) -> None:

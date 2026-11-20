@@ -1,5 +1,5 @@
 # Stable Diffusion 1.5 (50 steps, CFG 7.5)  x  zero-order search (Ma et al. 2025)
-# One of the configs/pairs/<model>_<optimizer>.yaml grid: every file shares the objectives,
+# One of the configs/experiments/<model>_<optimizer>.yaml grid: every file shares the objectives,
 # seeds, held-out seeds, prompts and (NFE-matched) budget, so runs are comparable with
 #   eigo compare runs/sd15_sep_cmaes runs/sd15_snes ... --labels ...  (add --match nfe with adamw)
 # Every parameter with its allowed values: configs/reference.yaml

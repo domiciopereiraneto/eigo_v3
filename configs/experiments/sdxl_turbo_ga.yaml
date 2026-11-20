@@ -1,5 +1,5 @@
 # SDXL-Turbo (1 step, no CFG, 512 px)  x  real-coded GA (generational, elitist)
-# One of the configs/pairs/<model>_<optimizer>.yaml grid: every file shares the objectives,
+# One of the configs/experiments/<model>_<optimizer>.yaml grid: every file shares the objectives,
 # seeds, held-out seeds, prompts and (NFE-matched) budget, so runs are comparable with
 #   eigo compare runs/sdxl_turbo_sep_cmaes runs/sdxl_turbo_snes ... --labels ...  (add --match nfe with adamw)
 # Every parameter with its allowed values: configs/reference.yaml

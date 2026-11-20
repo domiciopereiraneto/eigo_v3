@@ -79,7 +79,9 @@ summary = run_prompt(cfg, "a lighthouse at dusk", "runs/demo", ctx=ctx)
 4. The baseline (`x = 0`) is evaluated; then the optimiser runs ask/tell generations until the
    budget is reached. Each candidate is rendered from the same per-seed noise and scored; with
    several `evaluation.seeds` the fitness is the mean over seeds.
-5. The best candidate's image, genotype and decoded embeddings are saved. With
+5. The best candidate's image, genotype and decoded embeddings are saved. "Best" is the best
+   *searched* candidate: the baseline does not compete (`experiment.baseline_counts_as_best: false`,
+   the default), so an improvement can be negative. With
    `evaluation.test_seeds`, baseline and best are re-rendered on those held-out seeds and scored
    (`test` in `summary.json`). Then reports are built. `experiment.n_runs` repeats steps 4-5 with
    optimiser seeds `seed + r`.
@@ -218,6 +220,9 @@ methods), `report.md` and charts.
   is reused, so resumed and extended batches keep the same fitness scale. Fields added in 2.1 are
   left out of the fingerprint while they have their default values, so older runs still resume
   (a config that relied on the old default `normalization: range` must now set it explicitly).
+  The same holds for `experiment.baseline_counts_as_best`, whose default changed from `true` to
+  `false`: resuming a run or continuing a batch made with the other value raises an error that
+  says which value to set.
 * Tuning: the Optuna study is stored in `study.db`. Crashed trials are detected by heartbeat and
   re-queued with the same parameters, and trial directories are keyed by a parameter hash, so the
   re-queued trial resumes its per-prompt checkpoints. `n_trials` is a total target.

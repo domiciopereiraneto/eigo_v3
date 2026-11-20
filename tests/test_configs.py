@@ -1,4 +1,4 @@
-"""Every shipped config loads, and the model x optimizer grid in configs/pairs is consistent."""
+"""Every shipped config loads, and the model x optimizer grid in configs/experiments is consistent."""
 
 from pathlib import Path
 
@@ -9,8 +9,8 @@ from eigo.experiment.runner import planned_evaluations
 from eigo.optimizers import build_optimizer
 
 CONFIGS = Path(__file__).resolve().parent.parent / "configs"
-PAIRS = sorted((CONFIGS / "pairs").glob("*.yaml"))
-MODELS = ("sd15", "sdxl_base", "sdxl_turbo", "sana_sprint")
+PAIRS = sorted((CONFIGS / "experiments").glob("*.yaml"))
+MODELS = ("sd15", "sdxl_turbo", "sana_sprint")
 OPTIMIZERS = ("adamw", "zero_order", "cosyne", "ga", "sep_cmaes", "snes")
 
 
@@ -37,7 +37,7 @@ def test_pair_budget_is_whole_generations_and_nfe_matched(path):
 
 @pytest.mark.parametrize("model", MODELS)
 def test_pairs_share_the_protocol_within_a_model(model):
-    cfgs = [load_config(CONFIGS / "pairs" / f"{model}_{o}.yaml") for o in OPTIMIZERS]
+    cfgs = [load_config(CONFIGS / "experiments" / f"{model}_{o}.yaml") for o in OPTIMIZERS]
     ref = cfgs[0]
     for c in cfgs[1:]:
         assert c.objectives == ref.objectives and c.evaluation == ref.evaluation

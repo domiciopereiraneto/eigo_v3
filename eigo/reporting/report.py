@@ -58,9 +58,9 @@ def _baseline_counts(run_dir: Path) -> bool:
     try:
         import yaml
         cfg = yaml.safe_load((run_dir / "config.yaml").read_text())
-        return bool(cfg["experiment"].get("baseline_counts_as_best", True))
+        return bool(cfg["experiment"].get("baseline_counts_as_best", False))
     except Exception:
-        return True
+        return False
 
 
 def best_so_far_curve(run_dir: Path, column: str, max_eval: Optional[int] = None) -> np.ndarray:

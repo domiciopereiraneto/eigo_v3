@@ -31,8 +31,10 @@ class ExperimentConfig:
     checkpoint_every: int = 1  # generations between checkpoints (0 disables)
     resume: bool = True
     # Count the unmodified prompt embedding (evaluated before search) as a candidate
-    # for the returned best solution.
-    baseline_counts_as_best: bool = True
+    # for the returned best solution. Default false: the result is always a searched
+    # candidate, so "best" and "improvement" show what the search found (improvement can
+    # be negative when it found nothing better than the original).
+    baseline_counts_as_best: bool = False
     # Independent optimiser runs per prompt (optimizer.seed + r for run r). Run 0 is
     # stored in the usual directory, run r >= 1 in "<dir>__runXX". Reports average
     # over runs per prompt before aggregating over prompts.
