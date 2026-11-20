@@ -172,8 +172,22 @@ def test_cost_accounts_for_gradient_steps(tmp_path):
     steps = 25  # toy backend default, no CFG
     assert es["cost"]["nfe_per_image"] == steps and es["cost"]["gradient_factor"] == 1
     assert es["cost"]["nfe_equiv_per_evaluation"] == steps * 2  # two seeds
-    assert gd["cost"]["gradient_factor"] == 4  # forward + backward (x2) + checkpoint recompute
-    assert gd["cost"]["nfe_equiv_total"] == pytest.approx(6 * steps * 2 * 4)
+    assert gd["cost"]["gradient_factor"] == 3  # forward + activation-only backward + checkpoint recompute
+    assert gd["cost"]["nfe_equiv_total"] == pytest.approx(6 * steps * 2 * 3)
+
+
+def test_nfe_per_evaluation_corrects_the_old_cost_model():
+    from eigo.experiment.runner import gradient_factor, nfe_per_evaluation
+
+    assert gradient_factor(True) == 3 and gradient_factor(False) == 2
+    old = {"cost": {"nfe_equiv_per_evaluation": 400.0, "gradient_factor": 4.0}}  # SD1.5 50 steps x CFG
+    assert nfe_per_evaluation(old) == pytest.approx(300.0)
+    old_no_ckpt = {"cost": {"nfe_equiv_per_evaluation": 300.0, "gradient_factor": 3.0}}
+    assert nfe_per_evaluation(old_no_ckpt) == pytest.approx(200.0)
+    new = {"cost": {"nfe_equiv_per_evaluation": 300.0, "gradient_factor": 3.0, "cost_model": "frozen_weights"}}
+    assert nfe_per_evaluation(new) == pytest.approx(300.0)
+    es = {"cost": {"nfe_equiv_per_evaluation": 100.0, "gradient_factor": 1.0}}
+    assert nfe_per_evaluation(es) == pytest.approx(100.0)
 
 
 def test_compare_uses_a_common_evaluation_count(tmp_path):

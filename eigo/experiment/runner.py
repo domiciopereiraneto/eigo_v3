@@ -487,23 +487,47 @@ def budget_warning(cfg: Config, opt) -> Optional[str]:
     return msg
 
 
+#: Version of the NFE cost model stored in summary.json. Summaries without it used the
+#: pre-"frozen" model (gradient step = 3 forwards, 4 with checkpointing) and are corrected
+#: by ``nfe_per_evaluation`` when compared.
+COST_MODEL = "frozen_weights"
+
+
+def gradient_factor(checkpointing: bool) -> float:
+    """Forward-equivalents of a gradient step through frozen networks: forward (1) +
+    activation-only backward (~1) + recomputation with gradient checkpointing (1)."""
+    return 2.0 + (1.0 if checkpointing else 0.0)
+
+
+def nfe_per_evaluation(summary: Dict[str, Any]) -> Optional[float]:
+    """NFE-equivalents per evaluation of a finished run under the current cost model."""
+    cost = summary.get("cost") or {}
+    per_eval = cost.get("nfe_equiv_per_evaluation")
+    if not per_eval:
+        return None
+    factor = float(cost.get("gradient_factor", 1.0))
+    if factor > 1.0 and cost.get("cost_model") != COST_MODEL:  # old model: one forward too many
+        per_eval = float(per_eval) * (factor - 1.0) / factor
+    return float(per_eval)
+
+
 def evaluation_cost(cfg: Config, backend, opt, evaluations: int, total_s: float) -> Dict[str, Any]:
     """Compute cost of the search in denoiser function evaluations (NFE).
 
     nfe_per_image = steps x (2 with classifier-free guidance, else 1). A gradient step
-    costs a forward and a backward pass, counted as 3 forward-equivalents, plus one more
-    forward when gradient checkpointing recomputes activations. Reward-model and VAE
-    passes and reference renders are not included (see wall-clock for those).
+    costs a forward and a backward pass. Every weight is frozen, so the backward pass only
+    propagates gradients through the activations (~1 forward, not the ~2 of training,
+    where weight gradients are also needed): 2 forward-equivalents, plus one more forward
+    when gradient checkpointing recomputes activations (see ``gradient_factor``).
+    Reward-model and VAE passes and reference renders are not included (see wall-clock).
     """
     steps = int(getattr(backend, "steps", 0) or 0)
     nfe_image = steps * (2 if getattr(backend, "do_cfg", False) else 1)
     n_seeds = len(cfg.evaluation.seeds)
-    factor = 1.0
-    if opt.gradient_based:
-        factor = 3.0 + (1.0 if cfg.backend.gradient_checkpointing else 0.0)
+    factor = gradient_factor(cfg.backend.gradient_checkpointing) if opt.gradient_based else 1.0
     per_eval = nfe_image * n_seeds * factor
     return {"nfe_per_image": nfe_image, "images_per_evaluation": n_seeds, "gradient_factor": factor,
-            "nfe_equiv_per_evaluation": per_eval, "nfe_equiv_total": per_eval * evaluations,
+            "cost_model": COST_MODEL, "nfe_equiv_per_evaluation": per_eval, "nfe_equiv_total": per_eval * evaluations,
             "wall_clock_per_evaluation_s": total_s / max(1, evaluations)}
 
 

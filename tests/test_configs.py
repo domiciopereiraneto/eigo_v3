@@ -30,9 +30,9 @@ def test_pair_budget_is_whole_generations_and_nfe_matched(path):
     opt = build_optimizer(cfg.optimizer, 1000)
     budget = cfg.budget.max_evaluations
     assert planned_evaluations(opt, budget) == budget  # no evaluation wasted
-    # gradient steps cost ~4 forward passes (forward + backward + checkpoint recomputation)
-    factor = 4 if opt.gradient_based else 1
-    assert budget * factor == 256
+    # gradient steps cost 3 forward passes (forward + activation-only backward + checkpoint recomputation)
+    factor = 3 if opt.gradient_based else 1
+    assert 256 - factor < budget * factor <= 256
 
 
 @pytest.mark.parametrize("model", MODELS)

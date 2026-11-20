@@ -67,6 +67,22 @@ ctx = Context(cfg)                       # loads generator + scorers once
 summary = run_prompt(cfg, "a lighthouse at dusk", "runs/demo", ctx=ctx)
 ```
 
+## Campaigns over several GPUs / hosts
+
+`configs/campaign/drawbench.yaml` defines a grid of units `<model>__<optimizer>__<metric>`; each unit
+is tuned (`eigo tune` on DiffusionDB prompts) and then run on DrawBench with the best parameters
+(`eigo batch`). `scripts/campaign.py` distributes the units (one process per GPU slot):
+
+```bash
+python scripts/campaign.py --smoke --only 'sdxl_turbo__snes__*' worker --gpus 0   # quick end-to-end check
+python scripts/campaign.py worker --gpus 0,1,2      # shared filesystem: every host claims units
+python scripts/campaign.py plan --workers hostA:0,1,2 hostB:0,1@2.0 -o plan.yaml  # separate filesystems
+python scripts/campaign.py worker --plan plan.yaml --host hostB                   # ... on hostB, then rsync
+python scripts/campaign.py status
+```
+
+See `python scripts/campaign.py --help` for the details (claims, stale takeover, `--stage`, `--retry-failed`).
+
 ## How a run works
 
 1. The backend encodes the prompt: `E0` (e.g. SD: `prompt_embeds` 77×768; SDXL: `prompt_embeds`
@@ -191,7 +207,8 @@ runs/<name>/
 
 `summary.json` also holds `test` (baseline / best / improvement on the held-out seeds), `eval_only`,
 the normalisation statistics, and `cost`: denoiser evaluations per image (steps × 2 with CFG),
-NFE-equivalents per evaluation (× seeds; × 3 for a gradient step's forward + backward, × 4 with
+NFE-equivalents per evaluation (× seeds; × 2 for a gradient step's forward + backward, which only
+propagates through activations since every weight is frozen; × 3 with
 gradient checkpointing) and in total, and wall-clock per evaluation.
 
 `metrics.csv` has, for the combined fitness and every objective (with its role: optimised or

@@ -204,7 +204,8 @@ optimizer:
   #   popsize: 16
   #
   # adamw (alias adam) - gradient-based: back-propagates through the sampler and the reward models.
-  #   One evaluation per step, costing ~3-4x the denoiser passes of a forward evaluation (see the
+  #   One evaluation per step, costing 3x the denoiser passes of a forward evaluation with gradient
+  #   checkpointing (forward + activation-only backward + recompute; 2x without; see the
   #   cost in summary.json and `eigo compare --match nfe`). Optimised objectives must be differentiable.
   #   lr: 0.05
   #   betas: [0.9, 0.999]

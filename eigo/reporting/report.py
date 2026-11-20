@@ -320,7 +320,9 @@ def _matched_index(summary: Dict, match: str, budget: float) -> int:
     """Evaluation index of a run at the common budget (evaluations or NFE-equivalents)."""
     if match == "evaluations":
         return int(budget)
-    per_eval = (summary.get("cost") or {}).get("nfe_equiv_per_evaluation")
+    from ..experiment.runner import nfe_per_evaluation
+
+    per_eval = nfe_per_evaluation(summary)
     if not per_eval:
         raise ValueError(f"match='nfe' needs cost information in summary.json (re-run with eigo >= 2.1): "
                          f"{summary['prompt']!r}")
@@ -470,7 +472,9 @@ def compare_batches(batch_dirs: Sequence, out_dir, labels: Optional[Sequence[str
 
 
 def _cost(summary: Dict) -> float:
-    per_eval = (summary.get("cost") or {}).get("nfe_equiv_per_evaluation")
+    from ..experiment.runner import nfe_per_evaluation
+
+    per_eval = nfe_per_evaluation(summary)
     if not per_eval:
         raise ValueError("match='nfe' needs cost information in summary.json (re-run with eigo >= 2.1)")
     return float(per_eval)

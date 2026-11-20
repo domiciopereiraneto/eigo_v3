@@ -41,5 +41,6 @@ evaluation:
 
 dataset: {name: parti, limit: 20}   # eigo batch only
 
-budget: {max_evaluations: 64}    # 64 steps x ~4 forward-equivalents = the NFE budget of 256
+budget: {max_evaluations: 85}    # 85 steps x 3 forward-equivalents (frozen weights, checkpointing)
+                                 # = 255 ~ the NFE budget of 256
                                  # forward evaluations (compare with: eigo compare --match nfe)
