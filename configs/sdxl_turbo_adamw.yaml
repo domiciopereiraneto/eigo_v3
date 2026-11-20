@@ -1,0 +1,25 @@
+# Gradient-based baseline: AdamW, back-propagating through the 1-step SDXL-Turbo sampler
+# and the reward models (activation checkpointing keeps memory bounded).
+# Every parameter with its allowed values: configs/reference.yaml
+experiment: {name: sdxl_turbo_adamw, output_dir: runs}
+
+backend:
+  name: sdxl                     # sd | sdxl | sana_sprint
+  model_id: stabilityai/sdxl-turbo   # "turbo" in the id -> 1 step, guidance 0, 512px defaults
+  device: cuda:0
+  gradient_checkpointing: true   # recompute activations in the backward pass to save memory
+
+search_space: {components: [prompt_embeds, pooled_prompt_embeds]}   # sdxl tokens (77 x 2048) + pooled (1280)
+
+optimizer:
+  name: adamw                    # gradient-based: one evaluation per step
+  params: {lr: 0.02, weight_decay: 0.01, grad_clip: 10.0}
+  # lr: step size | weight_decay: pull towards the original prompt | grad_clip: max gradient norm
+  # also: betas ([0.9, 0.999]), eps (1e-8), init_std (0.0)
+
+objectives:
+  items:                         # all must be differentiable (every built-in one is)
+    - {type: imagereward, weight: 1.0}
+    - {type: aesthetic, variant: laion_v2, weight: 1.0}   # variant: laion_v2 | laion_v1 | sac
+
+budget: {max_evaluations: 100}   # = 100 gradient steps per prompt

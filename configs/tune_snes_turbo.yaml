@@ -1,0 +1,25 @@
+# Optuna study: tune SNES on SDXL-Turbo over a few DrawBench prompts.
+# Run: eigo tune -c configs/tune_snes_turbo.yaml   (re-run the same command to resume)
+# Every parameter with its allowed values: configs/reference.yaml
+experiment: {name: tune_snes_turbo, output_dir: runs}
+
+backend: {name: sdxl, model_id: stabilityai/sdxl-turbo, device: cuda:0, batch_size: 16}
+search_space: {components: [prompt_embeds, pooled_prompt_embeds]}
+optimizer: {name: snes, params: {popsize: 16}}   # values here are overridden by tuning.search_space per trial
+objectives:
+  items:
+    - {type: imagereward, weight: 1.0}
+    - {type: aesthetic, variant: laion_v2, weight: 1.0}
+
+tuning:
+  study_name: snes_sigma_popsize # same name = resume the same study
+  n_trials: 30                   # also: timeout_s (stop after N seconds)
+  metric: improvement            # best_fitness | improvement (best - baseline) | auc (rewards fast progress)
+  sampler: tpe                   # tpe | random | cmaes | grid
+  pruner: median                 # median (stop unpromising trials early) | none
+  dataset: {name: drawbench, shuffle: true, seed: 0, limit: 6}   # tuning prompts (or `prompts: [...]`)
+  budget: {max_evaluations: 160} # per-prompt budget during tuning
+  search_space:                  # dotted config path -> {type: float | int | categorical, ...}
+    optimizer.params.sigma0: {type: float, low: 0.02, high: 0.5, log: true}
+    optimizer.params.popsize: {type: int, low: 8, high: 32, step: 8}
+    optimizer.params.lr_mean: {type: float, low: 0.3, high: 1.5}

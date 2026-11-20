@@ -1,0 +1,273 @@
+# =============================================================================
+# eigo configuration reference
+# =============================================================================
+# Every parameter eigo accepts, with its default value, meaning and allowed values.
+# This file is itself a valid config (all values below are the defaults, except
+# where marked), so it can be copied as a starting point.
+#
+# General rules
+#   * Unknown keys are an error (a typo never silently does nothing).
+#   * Omitted keys take the defaults shown here; `null` means "unset / use the
+#     backend's or model's own default".
+#   * Any value can be overridden from the command line with a dotted path:
+#       eigo run -c cfg.yaml -p "..." --set optimizer.params.sigma0=0.3 budget.max_evaluations=160
+#   * Resuming: the sections experiment, budget, dataset and tuning can be changed
+#     without invalidating existing checkpoints. Changing anything in backend,
+#     search_space, optimizer, objectives or evaluation makes a different run
+#     (resume into the same directory is refused).
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# experiment: where results go and what is saved
+# -----------------------------------------------------------------------------
+experiment:
+  name: eigo                     # experiment name; results go to <output_dir>/<name>/...
+  output_dir: runs               # root directory for all results
+  save_images: best              # which candidate images to save, besides baseline.png and best.png:
+                                 #   best            - only best.png (best image found)
+                                 #   generation_best - also images/gen_XXXX.png: best of each generation
+                                 #   all             - also images/eval_XXXXX.png: every evaluated candidate
+  save_population: false         # true: save every individual of every generation to
+                                 #   population/gen_XXXX/ (ind_XXX.png + population.npz holding
+                                 #   genotypes, fitness, evaluation ids and per-objective scores).
+                                 #   Disk-heavy: genotypes are popsize x dim float32 per generation.
+  checkpoint_every: 1            # generations between checkpoints (int >= 0; 0 = only at start/end)
+  resume: true                   # true: re-running continues from checkpoint.pt / skips finished prompts
+                                 # false: ignore existing checkpoints and start over
+  baseline_counts_as_best: true  # true: the unmodified prompt can be returned as the best solution
+                                 # false: the best is always a searched candidate
+  verbose: true                  # print per-generation progress, scores and ETA
+
+
+# -----------------------------------------------------------------------------
+# backend: the frozen text-to-image model
+# -----------------------------------------------------------------------------
+backend:
+  name: sd                       # sd (aliases sd1, sd2, stable_diffusion) - SD 1.x / 2.x
+                                 # sdxl (alias sdxl_turbo)                - SDXL base / SDXL-Turbo
+                                 # sana_sprint (alias sana)               - Sana-Sprint
+  model_id: null                 # Hugging Face repo id or local path. Defaults per backend:
+                                 #   sd:          stable-diffusion-v1-5/stable-diffusion-v1-5
+                                 #   sdxl:        stabilityai/stable-diffusion-xl-base-1.0
+                                 #                (an id containing "turbo" switches to Turbo defaults)
+                                 #   sana_sprint: Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers
+  device: cuda:0                 # torch device: cuda:0, cuda:1, ..., cpu
+  dtype: null                    # float16 (fp16) | bfloat16 (bf16) | float32 (fp32)
+                                 #   null = backend default: float16 for sd/sdxl, bfloat16 for sana_sprint
+  height: null                   # image size in pixels (multiple of 8); null = model native size
+  width: null                    #   (SD1.5: 512, SD2-base: 512, SDXL: 1024, SDXL-Turbo: 512, Sana-Sprint: 1024)
+  num_inference_steps: null      # denoising steps; null = backend default:
+                                 #   sd 25 | sdxl 30 | sdxl-turbo 1 | sana_sprint 2
+  guidance_scale: null           # classifier-free guidance; null = backend default:
+                                 #   sd 7.5 | sdxl 5.0 | sdxl-turbo 0.0 (no CFG) | sana_sprint 4.5 (embedded guidance)
+                                 #   <= 1.0 disables CFG (half the UNet cost)
+  negative_prompt: ""            # negative prompt used by CFG (sd/sdxl); kept fixed, not optimised
+  scheduler: null                # sd/sdxl only. Deterministic samplers only (the noise must be fixed per seed):
+                                 #   ddim | euler | dpmpp_2m | pndm | heun
+                                 #   null = backend default: dpmpp_2m for sd, euler for sdxl (trailing for Turbo)
+  batch_size: 4                  # images per denoising call (int >= 1); larger = faster, more GPU memory
+  pad_batches: true              # pad the last chunk to batch_size so results are bit-identical however
+                                 #   candidates are grouped (fp16 kernels depend on batch shape); costs some compute
+  gradient_checkpointing: true   # gradient-based optimizers only (adamw): recompute activations to save memory
+  vae_fp32: null                 # decode with the VAE in float32; null = automatic (on for the SDXL VAE in fp16,
+                                 #   which overflows otherwise)
+  extra: {}                      # backend-specific options:
+                                 #   all:         from_pretrained: {...}   extra kwargs for diffusers from_pretrained
+                                 #   sana_sprint: max_timesteps (1.5708), intermediate_timesteps (1.3),
+                                 #                max_sequence_length (300), complex_human_instruction (true)
+
+
+# -----------------------------------------------------------------------------
+# search_space: which part of the prompt embedding is optimised
+# -----------------------------------------------------------------------------
+# A genotype x (a vector of `dim` numbers) is decoded to embeddings
+#   E(x) = E_0 + s * B x
+# where E_0 is the original prompt embedding (x = 0 reproduces the unmodified image).
+search_space:
+  components: null               # embedding tensors to search; null = all the backend exposes:
+                                 #   sd:          [prompt_embeds]                        (77 x 768 SD1, 77 x 1024 SD2)
+                                 #   sdxl:        [prompt_embeds, pooled_prompt_embeds]  (77 x 2048 and 1280)
+                                 #   sana_sprint: [prompt_embeds]                        (300 x 2304, Gemma)
+  tokens: all                    # token positions searched in token-wise components:
+                                 #   all        - every position (incl. padding)
+                                 #   active     - only non-padding positions (BOS + prompt + EOS): much smaller dim
+                                 #   [0, 1, 5]  - explicit list of indices
+  projection_dim: null           # null = search the selected values directly (dim = number of values).
+                                 # int d  = search a random d-dimensional orthonormal subspace (dim = d);
+                                 #          must be smaller than the selected dimension. Needed for full cmaes
+                                 #          on large spaces.
+  projection_seed: 0             # seed of the random subspace
+  scale_mode: std                # std      - one genotype unit = step_scale x std of the base embedding values
+                                 #            (step sizes comparable across models/components)
+                                 # absolute - one genotype unit = step_scale in raw embedding units
+  step_scale: 1.0                # multiplier of the unit above (float > 0)
+  bound: null                    # null = unbounded; float b = clip every genotype coordinate to [-b, b]
+
+
+# -----------------------------------------------------------------------------
+# optimizer: the search algorithm
+# -----------------------------------------------------------------------------
+# popsize = candidates evaluated per generation. When null it defaults to
+# 4 + floor(3 ln(dim)) (e.g. 36 for dim 59k). Unknown params are an error.
+optimizer:
+  name: cmaes                    # see the list below
+  seed: 0                        # random seed of the optimizer (int)
+  params: {}                     # algorithm-specific parameters:
+  #
+  # cmaes (alias cma) - full-covariance CMA-ES (pycma). Memory O(dim^2): use with projection_dim.
+  #   sigma0: 0.2          initial step size (genotype units)
+  #   popsize: null        candidates per generation
+  #   max_dim: 4096        refuse to run above this dim (safety against huge covariance matrices)
+  #   cma_options: {}      raw pycma options, e.g. {CMA_elitist: true, tolfun: 1e-6}
+  #
+  # sep_cmaes (aliases sepcma, sep-cma-es) - diagonal CMA-ES, O(dim). Suited to the full 59k+ dims.
+  #   sigma0: 0.2          initial step size
+  #   popsize: null
+  #
+  # snes - Separable Natural Evolution Strategy, O(dim).
+  #   sigma0: 0.2          initial per-coordinate step size
+  #   popsize: null        (rounded up to even when antithetic)
+  #   lr_mean: 1.0         learning rate of the mean
+  #   lr_sigma: null       learning rate of the step sizes; null = (3 + ln d) / (5 sqrt d)
+  #   antithetic: false    mirrored sampling (x+e, x-e)
+  #
+  # ga (alias genetic) - real-coded generational GA with elitism. Elites are not re-evaluated, so
+  #   after the first generation each generation costs popsize - elite evaluations.
+  #   popsize: 32
+  #   elite: 2             best individuals copied unchanged (0 <= elite < popsize)
+  #   tournament_size: 3   tournament selection size
+  #   crossover: uniform   uniform | one_point | arithmetic | blend (BLX-alpha)
+  #   crossover_prob: 0.9  probability that a child is produced by crossover (else copy of parent)
+  #   blend_alpha: 0.5     alpha of blend crossover
+  #   mutation_rate: 0.1   probability that each coordinate is mutated
+  #   mutation_std: 0.1    std of the Gaussian mutation
+  #   init_std: 0.2        std of the initial population around the original prompt
+  #   include_x0: false    put the unmodified prompt (x = 0) in the initial population
+  #
+  # cosyne - Cooperative Synapse NeuroEvolution (GA + per-coordinate permutation of offspring).
+  #   popsize: 32
+  #   elite_ratio: 0.25    fraction kept each generation
+  #   tournament_size: 2
+  #   crossover: one_point uniform | one_point | arithmetic | blend
+  #   mutation_rate: 0.3
+  #   mutation_std: 0.1
+  #   init_std: 0.2
+  #   permute_prob: 1.0    probability an offspring entry joins its column's permutation, in [0, 1]
+  #   include_x0: false
+  #
+  # random (aliases random_search, random_sampling) - independent samples around the original prompt.
+  #   sigma: 0.2           sampling scale
+  #   popsize: 16
+  #   distribution: normal normal | uniform
+  #
+  # zero_order (aliases zo, zero_order_search) - pivot + neighbourhood search (Ma et al. 2025).
+  #   step_size: 0.1       neighbourhood radius
+  #   popsize: 8           neighbours per generation (the first generation also evaluates the pivot)
+  #   neighborhood: gaussian  gaussian | sphere
+  #   accept: improve      improve (move only if better) | always
+  #   step_decay: 1.0      multiply step_size by this after a failed generation (1.0 = fixed)
+  #   min_step: 0.0001     lower limit of step_size
+  #
+  # adamw (alias adam) - gradient-based: back-propagates through the sampler and the reward models.
+  #   One evaluation per step. All objectives must be differentiable.
+  #   lr: 0.05
+  #   betas: [0.9, 0.999]
+  #   weight_decay: 0.0    pulls the genotype towards 0, i.e. towards the original prompt
+  #   eps: 1.0e-8
+  #   grad_clip: null      max gradient norm (null = no clipping)
+  #   init_std: 0.0        start from a random perturbation of the original prompt
+
+
+# -----------------------------------------------------------------------------
+# objectives: how candidates are scored
+# -----------------------------------------------------------------------------
+# fitness = sum_i w_i * norm(s_i) / sum_i |w_i|   (maximised)
+objectives:
+  normalization: range           # range  - norm(s) = (s - lo) / (hi - lo), using `range` (or the default range)
+                                 # zscore - norm(s) = (s - mean) / std; every item needs mean and std
+                                 # none   - raw scores
+  device: null                   # default device of all scorers; null = backend.device
+  dtype: float16                 # scorer precision: float16 | bfloat16 | float32
+  items:                         # list of objectives (at least one; each name must be unique)
+    - type: aesthetic            # aesthetic | clipscore (alias clip) | pickscore | hpsv2 (alias hps) | imagereward
+      name: null                 # key used in logs/CSVs; null = type or type_variant (e.g. aesthetic_laion_v2)
+      weight: 1.0                # weight in the fitness (negative = minimise that score)
+      variant: null              # model variant (type-specific, see below)
+      model_id: null             # override the model checkpoint (HF id or path)
+      device: null               # override the device for this scorer
+      range: null                # [lo, hi] for range normalisation; null = type default (below)
+      mean: null                 # for zscore normalisation
+      std: null                  # for zscore normalisation
+      params: {}                 # type-specific options (below)
+  #
+  # type          variant                         default range   params
+  # ------------  ------------------------------  --------------  -----------------------------------------------
+  # aesthetic     laion_v2 (default) | laion_v1   [1, 10]         sac only: clip: vit_b_16 (default) | vit_b_32 | vit_l_14
+  #               | sac
+  # clipscore     -                               [0, 50]         w: 100.0  (score = w * max(cos, 0); default model
+  #                                                               openai/clip-vit-large-patch14; original CLIPScore:
+  #                                                               model_id openai/clip-vit-base-patch32, w 2.5)
+  # pickscore     -                               [0, 30]         processor_id: laion/CLIP-ViT-H-14-laion2B-s32B-b79K
+  # hpsv2         v2.1 (default) | v2.0           [0, 0.5]        -
+  # imagereward   -                               [-2.5, 2.5]     half: false  (true = fp16 BLIP; numerically fragile)
+
+
+# -----------------------------------------------------------------------------
+# budget: when a single prompt's search stops (the first limit reached wins)
+# -----------------------------------------------------------------------------
+budget:
+  max_evaluations: 100           # candidate evaluations per prompt (baseline not counted; seeds do not
+                                 #   multiply it). A generation only starts if all its candidates fit,
+                                 #   so use a multiple of popsize. null = no limit.
+  max_generations: null          # generations per prompt; null = no limit
+  time_limit_s: null             # wall-clock seconds of search per prompt; null = no limit
+                                 # at least one of the three must be set
+
+
+# -----------------------------------------------------------------------------
+# evaluation: initial-noise seeds
+# -----------------------------------------------------------------------------
+evaluation:
+  seeds: [0]                     # every candidate is rendered from the same noise per seed; with several
+                                 #   seeds fitness is the mean over seeds (more robust, cost x len(seeds))
+
+
+# -----------------------------------------------------------------------------
+# dataset: prompts for `eigo batch` (ignored by `eigo run -p`)
+# -----------------------------------------------------------------------------
+# Applied in order: categories -> shuffle -> start -> limit.
+dataset:
+  name: null                     # parti | drawbench | file
+  path: null                     # for name: file - .txt (one prompt per line) | .csv | .tsv | .jsonl | .json
+                                 #   (column prompt / text / caption; optional category)
+  categories: null               # keep only these categories, e.g. [Animals, Vehicles]
+                                 #   (Parti matches Category or Challenge; case-insensitive)
+  limit: null                    # number of prompts to run; null = all
+  start: 0                       # skip the first N prompts
+  shuffle: false                 # shuffle before start/limit (reproducible with seed)
+  seed: 0                        # shuffle seed
+
+
+# -----------------------------------------------------------------------------
+# tuning: Optuna hyper-parameter search (`eigo tune`)
+# -----------------------------------------------------------------------------
+tuning:
+  study_name: eigo_tuning        # Optuna study name (re-running the same name resumes the study)
+  n_trials: 20                   # number of trials
+  timeout_s: null                # stop the study after this many seconds; null = no limit
+  metric: improvement            # trial score, averaged over the tuning prompts:
+                                 #   best_fitness - best fitness found
+                                 #   improvement  - best fitness - baseline fitness
+                                 #   auc          - mean best-so-far fitness over the budget (rewards speed)
+  sampler: tpe                   # tpe | random | cmaes | grid (grid needs `choices` or `grid` per parameter)
+  sampler_seed: 0
+  pruner: median                 # median (stop unpromising trials early) | none
+  storage: null                  # Optuna storage URL; null = sqlite file in the study directory
+  search_space: {}               # dotted config path -> distribution, e.g.
+                                 #   optimizer.params.sigma0:  {type: float, low: 0.02, high: 1.0, log: true}
+                                 #   optimizer.params.popsize: {type: int, low: 4, high: 32, step: 4}
+                                 #   search_space.projection_dim: {type: categorical, choices: [null, 256, 1024]}
+  dataset: {}                    # tuning prompts; same keys as the top-level `dataset` section
+  prompts: null                  # explicit list of tuning prompts (overrides tuning.dataset)
+  budget: null                   # per-prompt budget during tuning (same keys as `budget`); null = top-level budget

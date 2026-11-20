@@ -1,0 +1,32 @@
+# Sana-Sprint 0.6B (2 steps, 1024px) + GA over the active Gemma tokens.
+# Every parameter with its allowed values: configs/reference.yaml
+experiment: {name: sana_sprint_ga, output_dir: runs}
+
+backend:
+  name: sana_sprint              # sd | sdxl | sana_sprint
+  model_id: Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers
+  device: cuda:0
+  num_inference_steps: 2
+  guidance_scale: 4.5            # embedded guidance (no extra CFG pass)
+  batch_size: 8                  # images per denoising call (speed vs GPU memory)
+  extra: {max_timesteps: 1.5708, intermediate_timesteps: 1.3, complex_human_instruction: true}
+  # extra (sana_sprint): max_timesteps / intermediate_timesteps = 2-step schedule,
+  # complex_human_instruction = prepend the pipeline's prompt-enhancing instruction (as diffusers does);
+  # also max_sequence_length (300)
+
+search_space: {tokens: active}   # all | active (non-padding only) | [explicit, indices]
+
+optimizer:
+  name: ga                       # cmaes | sep_cmaes | snes | ga | cosyne | random | zero_order | adamw
+  params: {popsize: 16, elite: 2, crossover: uniform, mutation_rate: 0.1, mutation_std: 0.1, init_std: 0.1}
+  # elite: best kept unchanged (not re-evaluated -> 14 evaluations/generation after the first)
+  # crossover: uniform | one_point | arithmetic | blend
+  # mutation_rate: per-coordinate probability | mutation_std: Gaussian std | init_std: initial spread
+  # also: tournament_size (3), crossover_prob (0.9), blend_alpha (0.5), include_x0 (false)
+
+objectives:
+  items:
+    - {type: pickscore, weight: 1.0}
+    - {type: aesthetic, variant: sac, weight: 1.0, params: {clip: vit_b_16}}   # clip: vit_b_16 | vit_b_32 | vit_l_14
+
+budget: {max_evaluations: 320}   # per prompt

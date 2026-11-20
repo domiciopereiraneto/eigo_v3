@@ -1,0 +1,29 @@
+# SDXL base with CFG + full-covariance CMA-ES in a 256-d random subspace of the embeddings.
+# Every parameter with its allowed values: configs/reference.yaml
+experiment: {name: sdxl_cmaes_proj, output_dir: runs}
+
+backend:
+  name: sdxl                     # sd | sdxl | sana_sprint
+  model_id: stabilityai/stable-diffusion-xl-base-1.0
+  device: cuda:0
+  num_inference_steps: 30        # denoising steps
+  guidance_scale: 5.0            # classifier-free guidance; <= 1 disables CFG
+  scheduler: euler               # ddim | euler | dpmpp_2m | pndm | heun (deterministic only)
+  batch_size: 4                  # images per denoising call (speed vs GPU memory)
+
+search_space:
+  tokens: active                 # only BOS + prompt + EOS tokens (all | active | [indices])
+  projection_dim: 256            # random orthonormal basis, scaled to keep per-coordinate magnitude;
+                                 # required here: full CMA-ES stores a dim x dim covariance (max_dim 4096)
+  projection_seed: 0             # seed of the random subspace
+
+optimizer:
+  name: cmaes                    # cmaes | sep_cmaes | snes | ga | cosyne | random | zero_order | adamw
+  params: {sigma0: 0.15, popsize: 12}   # cmaes also: max_dim (4096), cma_options ({} raw pycma options)
+
+objectives:
+  items:                         # normalization defaults to range
+    - {type: hpsv2, weight: 1.0}                         # variant: v2.1 (default) | v2.0
+    - {type: aesthetic, variant: laion_v2, weight: 0.5}  # variant: laion_v2 | laion_v1 | sac
+
+budget: {max_evaluations: 240}   # per prompt (240/12 = 20 generations)

@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eigo"
+version = "2.0.0"
+description = "Inference-time optimisation of prompt embeddings for frozen text-to-image diffusion models"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "torchvision",
+    "diffusers>=0.33",
+    "transformers>=4.51,<4.57",
+    "accelerate",
+    "safetensors",
+    "sentencepiece",
+    "protobuf",
+    "open_clip_torch>=2.24",
+    "cma>=3.3",
+    "optuna>=3.6",
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "pyyaml",
+    "datasets",
+    "pillow",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+# ImageReward ships BLIP code with loose pins; install with `pip install --no-deps image-reward fairscale`.
+imagereward = ["image-reward", "fairscale", "timm"]
+dev = ["pytest"]
+
+[project.scripts]
+eigo = "eigo.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["eigo*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: needs a CUDA GPU and model downloads"]

@@ -1,0 +1,39 @@
+# SD 1.5 + sep-CMA-ES directly on the full CLIP token embeddings (77 x 768 = 59k dims).
+# Every parameter with its allowed values: configs/reference.yaml
+experiment:
+  name: sd15_sepcma              # results go to <output_dir>/<name>/
+  output_dir: runs
+  save_images: generation_best   # best | generation_best (also best image of each generation) | all (every candidate)
+  save_population: false         # true: every individual per generation -> population/gen_XXXX/ (images + population.npz)
+  checkpoint_every: 1            # generations between checkpoints (0 = only start/end)
+
+backend:
+  name: sd                       # sd (SD 1.x / 2.x) | sdxl | sana_sprint
+  model_id: stable-diffusion-v1-5/stable-diffusion-v1-5   # for 2.x e.g. stabilityai/stable-diffusion-2-1-base
+  device: cuda:0
+  num_inference_steps: 50        # denoising steps (sd default 25)
+  guidance_scale: 7.5            # classifier-free guidance; <= 1 disables CFG
+  scheduler: dpmpp_2m            # ddim | euler | dpmpp_2m | pndm | heun (deterministic only)
+  batch_size: 8                  # images per denoising call (speed vs GPU memory)
+
+search_space:
+  tokens: all                    # all | active (non-padding only) | [explicit, indices]
+  scale_mode: std                # std: 1 genotype unit = 1 std of the base embedding | absolute: raw units
+  step_scale: 1.0                # multiplier of that unit
+
+optimizer:
+  name: sep_cmaes                # cmaes | sep_cmaes | snes | ga | cosyne | random | zero_order | adamw
+  seed: 42
+  params: {sigma0: 0.1, popsize: 16}   # sep_cmaes: sigma0 = initial step size, popsize = candidates/generation
+
+objectives:
+  normalization: range           # range | zscore | none
+                                 # range: fitness = sum_i w_i (s_i - lo_i)/(hi_i - lo_i) / sum_i |w_i|
+  items:                         # type: aesthetic | clipscore | pickscore | hpsv2 | imagereward
+    #- {type: aesthetic, variant: laion_v2, weight: 1.0}   # variant: laion_v2 | laion_v1 | sac
+    - {type: imagereward, weight: 1.0}
+
+budget: {max_evaluations: 240}   # per prompt; use a multiple of popsize (240/16 = 15 generations)
+evaluation: {seeds: [42]}        # initial-noise seeds; several = fitness averaged over seeds (cost x n)
+dataset: {name: parti, limit: 20}   # eigo batch only. name: parti | drawbench | file (+ path);
+                                    # also categories, start, shuffle, seed
