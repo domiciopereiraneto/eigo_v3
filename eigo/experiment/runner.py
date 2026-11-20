@@ -13,17 +13,23 @@ Run directory layout::
     best_genotype.npy     best genotype
     best_embeddings.pt    decoded best embeddings + fixed tensors (re-render later)
     checkpoint.pt         resumable state (written atomically)
-    summary.json          final metrics, written when the run stops
+    summary.json          final metrics, written when the run stops (incl. held-out test seeds, cost)
+    calibration.json      zscore statistics (standalone runs; batches keep it in the batch dir)
     plots/                evolution charts
 
 Budget semantics: a generation is only started if all its candidates fit in
 ``max_evaluations``; the unmodified-prompt baseline is not counted. Time is
 wall-clock of the search (models are loaded once, outside the run).
+
+``experiment.n_runs`` > 1 repeats the search with optimiser seeds
+``optimizer.seed + r``; run 0 uses the given directory, run r the sibling
+``<dir>__runXX``.
 """
 
 from __future__ import annotations
 
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -34,9 +40,11 @@ import torch
 from ..backends import build_backend
 from ..config import Config
 from ..objectives import ObjectiveSuite
+from ..objectives.combined import model_signature
 from ..optimizers import build_optimizer
 from ..search import PromptEmbeddingSpace
 from ..utils import (atomic_torch_save, hstack_images, save_image, to_jsonable, write_json)
+from .calibration import calibrate, needs_calibration
 from .evaluator import EvalBatch, Evaluator
 
 CHECKPOINT_VERSION = 1
@@ -53,7 +61,8 @@ class Context:
         self.load_time = time.perf_counter() - t0
 
     def matches(self, cfg: Config) -> bool:
-        return cfg.backend == self.cfg.backend and cfg.objectives == self.cfg.objectives
+        """Same models (weights, normalisation and statistics may differ per run)."""
+        return cfg.backend == self.cfg.backend and model_signature(cfg.objectives) == self.suite.signature
 
 
 class PromptRun:
@@ -147,7 +156,7 @@ class PromptRun:
         self.log(f"    scores | gen best: {gen_best} | gen mean: {gen_mean} | best: {best}")
 
     def _record(self, batch: EvalBatch, X: np.ndarray, generation: int, t_opt: float,
-                opt_info: Dict[str, float]) -> None:
+                opt_info: Dict[str, float], seeds: Optional[np.ndarray] = None) -> None:
         names = self.ctx.suite.names
         improved_idx = None
         for i in range(len(batch.fitness)):
@@ -157,9 +166,13 @@ class PromptRun:
             if is_best and (generation > 0 or self.cfg.experiment.baseline_counts_as_best):
                 self.best = {"fitness": f, "scores": {k: float(batch.raw[k][i]) for k in names},
                              "evaluation": self.evaluations, "generation": generation, "x": np.array(X[i])}
+                if seeds is not None:
+                    self.best["seeds"] = [int(v) for v in seeds[i]]
                 improved_idx = i
             row = {"evaluation": self.evaluations, "generation": generation, "fitness": f,
                    **{k: float(batch.raw[k][i]) for k in names}, "best_so_far": self.best["fitness"]}
+            if seeds is not None:
+                row["noise_seeds"] = " ".join(str(int(v)) for v in seeds[i])
             self.eval_rows.append(row)
             mode = self.cfg.experiment.save_images
             if mode == "all":
@@ -174,7 +187,7 @@ class PromptRun:
         f = batch.fitness
         row = {"generation": generation, "evaluations": self.evaluations, "elapsed_s": self.elapsed(),
                "n_candidates": len(f), "fitness_best": float(f.max()), "fitness_mean": float(f.mean()),
-               "fitness_std": float(f.std()), "fitness_min": float(f.min()), "fitness_max": float(f.max()),
+               "fitness_std": float(f.std(ddof=1)) if len(f) > 1 else 0.0, "fitness_min": float(f.min()), "fitness_max": float(f.max()),
                "best_so_far": self.best["fitness"]}
         for k in names:
             row[f"{k}_gen_best"] = float(batch.raw[k][gi])
@@ -227,12 +240,21 @@ class PromptRun:
             raise ValueError("experiment.save_images must be best | generation_best | all")
         self.out.mkdir(parents=True, exist_ok=True)
         (self.out / "images").mkdir(exist_ok=True)
+        if needs_calibration(cfg):  # standalone run: calibrate on this prompt
+            cfg = self.cfg = calibrate(cfg, self.ctx, [self.prompt], self.out / "calibration.json")
+        check_test_seeds(cfg)
+        suite.configure(cfg.objectives)
         cfg.save(self.out / "config.yaml")
 
         enc = backend.encode_prompt(self.prompt)
         space = PromptEmbeddingSpace(enc, cfg.search_space, device=backend.device)
         evaluator = Evaluator(backend, suite, space, enc, cfg.evaluation.seeds)
-        opt = build_optimizer(cfg.optimizer, space.dim, space.zeros())
+        opt = build_optimizer(cfg.optimizer, space.dim, space.zeros(), bound=cfg.search_space.bound)
+        space.clip_bound = not opt.handles_bounds
+        if cfg.search_space.bound is not None and space.clip_bound:
+            self.log(f"search_space.bound={cfg.search_space.bound}: {cfg.optimizer.name} does not handle bounds; "
+                     "genotypes are clipped when decoded")
+        budget_warning(cfg, opt)
         if opt.gradient_based:
             opt.to(backend.device)
         write_json(self.out / "run.json", {
@@ -240,7 +262,8 @@ class PromptRun:
             "backend": backend.describe(), "search_space": space.describe(), "objectives": suite.describe(),
             "optimizer": {"name": cfg.optimizer.name, "seed": cfg.optimizer.seed, "params": cfg.optimizer.params,
                           "popsize": getattr(opt, "popsize", None)},
-            "seeds": cfg.evaluation.seeds})
+            "seeds": cfg.evaluation.seeds, "test_seeds": cfg.evaluation.test_seeds,
+            "eval_only": suite.eval_only_names})
 
         self.generation, self.evaluations = 0, 0
         self.history: List[Dict[str, Any]] = []
@@ -268,6 +291,23 @@ class PromptRun:
         self._checkpoint(opt.state_dict())
         return self._finish(stop_reason, space, enc, opt)
 
+    def _evaluate_test(self, space, enc, best_x: np.ndarray) -> Optional[Dict[str, Any]]:
+        """Re-render baseline and best genotype on the held-out test seeds and score them."""
+        seeds = list(self.cfg.evaluation.test_seeds)
+        if not seeds:
+            return None
+        ev = Evaluator(self.ctx.backend, self.ctx.suite, space, enc, seeds)
+        batch = ev.evaluate(np.stack([space.zeros(), np.asarray(best_x, dtype=np.float64)]))
+        pts = {}
+        for i, name in enumerate(("baseline", "best")):
+            pts[name] = {"fitness": float(batch.fitness[i]), "scores": {k: float(v[i]) for k, v in batch.raw.items()}}
+        self._save_candidate_image(batch.images[0], self.out / "test_baseline.png")
+        self._save_candidate_image(batch.images[1], self.out / "test_best.png")
+        return {"seeds": seeds, **pts,
+                "improvement": {"fitness": pts["best"]["fitness"] - pts["baseline"]["fitness"],
+                                "scores": {k: pts["best"]["scores"][k] - pts["baseline"]["scores"][k]
+                                           for k in pts["best"]["scores"]}}}
+
     def _pre_limits(self) -> Optional[str]:
         b = self.cfg.budget
         if b.max_generations is not None and self.generation >= b.max_generations:
@@ -289,6 +329,7 @@ class PromptRun:
                 return "optimizer_stop"
             pre_state = opt.state_dict()
             t0 = time.perf_counter()
+            seeds = None
             if opt.gradient_based:
                 if b.max_evaluations is not None and self.evaluations + 1 > b.max_evaluations:
                     return "max_evaluations"
@@ -301,6 +342,7 @@ class PromptRun:
                 t_opt = time.perf_counter() - t1
             else:
                 X = opt.ask()
+                seeds = opt.candidate_seeds(len(self.cfg.evaluation.seeds))
                 if b.max_evaluations is not None and self.evaluations + len(X) > b.max_evaluations:
                     opt.load_state_dict(pre_state)  # undo the ask so resume is exact
                     if self.evaluations == 0:
@@ -308,12 +350,13 @@ class PromptRun:
                                          f"generation ({len(X)} candidates)")
                     return "max_evaluations"
                 t_ask = time.perf_counter() - t0
-                batch = evaluator.evaluate(X)
+                batch = evaluator.evaluate(X, seeds)
                 t1 = time.perf_counter()
                 opt.tell(X, batch.fitness)
                 t_opt = t_ask + time.perf_counter() - t1
             self.generation += 1
-            self._record(batch, X, self.generation, t_opt, opt.info())
+            self._record(batch, X, self.generation, t_opt, opt.info(),
+                         None if opt.gradient_based else seeds)
             h = self.history[-1]
             self._log_generation(h)
             if every and self.generation % every == 0:
@@ -329,10 +372,14 @@ class PromptRun:
         comps = {k: v.detach().cpu() for k, v in space.decode(best_x[None]).items()}
         torch.save({"prompt": self.prompt, "components": comps,
                     "fixed": {k: v.detach().cpu() for k, v in enc.fixed.items()},
-                    "backend": cfg.backend.name, "model_id": self.ctx.backend.model_id},
+                    "backend": cfg.backend.name, "model_id": self.ctx.backend.model_id,
+                    "seeds": self.best.get("seeds", list(cfg.evaluation.seeds))},
                    self.out / "best_embeddings.pt")
 
         total = self.elapsed()
+        t_test = time.perf_counter()
+        test = self._evaluate_test(space, enc, best_x)
+        t_test = time.perf_counter() - t_test
         n_gen = max(1, self.generation)
         summary = {
             "prompt": self.prompt, "meta": self.meta, "status": "completed", "stop_reason": stop_reason,
@@ -352,9 +399,21 @@ class PromptRun:
                 "overhead_s": total - sum(self.timing.values()),
                 "per_evaluation_s": total / max(1, self.evaluations),
                 "per_generation_s": total / n_gen,
+                "test_s": t_test,  # held-out re-rendering, not part of total_s
             },
+            "cost": evaluation_cost(cfg, self.ctx.backend, opt, self.evaluations, total),
+            "seeds": list(cfg.evaluation.seeds),
+            "eval_only": self.ctx.suite.eval_only_names,
+            "normalization": {"type": cfg.objectives.normalization,
+                              "stats": {k: {"mean": it["mean"], "std": it["std"]}
+                                        for k, it in self.ctx.suite.describe()["items"].items()
+                                        if it["mean"] is not None}},
+            "test": test,
         }
         write_json(self.out / "summary.json", summary)
+        if test is not None:
+            self.log(f"held-out seeds {test['seeds']}: best {test['best']['fitness']:.4f} vs baseline "
+                     f"{test['baseline']['fitness']:.4f}")
         try:
             from ..reporting import report_run
             report_run(self.out)
@@ -365,6 +424,84 @@ class PromptRun:
         return summary
 
 
+def check_test_seeds(cfg: Config) -> None:
+    overlap = set(cfg.evaluation.test_seeds) & set(cfg.evaluation.seeds)
+    if overlap:
+        raise ValueError(f"evaluation.test_seeds must be disjoint from evaluation.seeds (shared: {sorted(overlap)})")
+
+
+def planned_evaluations(opt, max_evaluations: int) -> int:
+    """Evaluations a run will actually use: whole generations only."""
+    first, nxt = opt.generation_sizes()
+    if max_evaluations < first:
+        return 0
+    return first + ((max_evaluations - first) // nxt) * nxt if nxt > 0 else first
+
+
+def budget_warning(cfg: Config, opt) -> Optional[str]:
+    """Warn when budget.max_evaluations leaves part of a generation unused."""
+    b = cfg.budget.max_evaluations
+    if b is None:
+        return None
+    used = planned_evaluations(opt, b)
+    if used == b or used == 0:
+        return None
+    first, nxt = opt.generation_sizes()
+    msg = (f"budget.max_evaluations={b} is not a whole number of generations for {cfg.optimizer.name} "
+           f"(first generation {first}, then {nxt} per generation): only {used} evaluations will be used. "
+           f"Use {used} or {used + nxt} so that methods compared at the same budget really get it.")
+    print(f"[eigo] warning: {msg}", flush=True)  # some libraries silence the warnings module
+    warnings.warn(msg, stacklevel=2)
+    return msg
+
+
+def evaluation_cost(cfg: Config, backend, opt, evaluations: int, total_s: float) -> Dict[str, Any]:
+    """Compute cost of the search in denoiser function evaluations (NFE).
+
+    nfe_per_image = steps x (2 with classifier-free guidance, else 1). A gradient step
+    costs a forward and a backward pass, counted as 3 forward-equivalents, plus one more
+    forward when gradient checkpointing recomputes activations. Reward-model and VAE
+    passes and reference renders are not included (see wall-clock for those).
+    """
+    steps = int(getattr(backend, "steps", 0) or 0)
+    nfe_image = steps * (2 if getattr(backend, "do_cfg", False) else 1)
+    n_seeds = len(cfg.evaluation.seeds)
+    factor = 1.0
+    if opt.gradient_based:
+        factor = 3.0 + (1.0 if cfg.backend.gradient_checkpointing else 0.0)
+    per_eval = nfe_image * n_seeds * factor
+    return {"nfe_per_image": nfe_image, "images_per_evaluation": n_seeds, "gradient_factor": factor,
+            "nfe_equiv_per_evaluation": per_eval, "nfe_equiv_total": per_eval * evaluations,
+            "wall_clock_per_evaluation_s": total_s / max(1, evaluations)}
+
+
+def run_dirs(out_dir, n_runs: int) -> List[Path]:
+    """Directories of the independent runs of one prompt (run 0 = ``out_dir``)."""
+    out_dir = Path(out_dir)
+    return [out_dir] + [out_dir.with_name(f"{out_dir.name}__run{r:02d}") for r in range(1, max(1, n_runs))]
+
+
+def run_config(cfg: Config, r: int) -> Config:
+    """Config of independent run ``r``: optimiser seed shifted by r."""
+    if r == 0:
+        return cfg
+    c = cfg.copy()
+    c.optimizer.seed = int(cfg.optimizer.seed) + r
+    return c
+
+
 def run_prompt(cfg: Config, prompt: str, out_dir, ctx: Optional[Context] = None,
                meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    return PromptRun(cfg, prompt, out_dir, ctx, meta).run()
+    """Optimise one prompt (``experiment.n_runs`` independent runs).
+
+    Returns the summary of run 0; with n_runs > 1 it also holds ``runs``: all summaries.
+    """
+    ctx = ctx if ctx is not None else Context(cfg)
+    if needs_calibration(cfg):  # one calibration shared by all runs of this prompt
+        cfg = calibrate(cfg, ctx, [prompt], Path(out_dir) / "calibration.json")
+    n = max(1, int(cfg.experiment.n_runs))
+    summaries = [PromptRun(run_config(cfg, r), prompt, d, ctx, {**(meta or {}), "run": r}).run()
+                 for r, d in enumerate(run_dirs(out_dir, n))]
+    if n == 1:
+        return summaries[0]
+    return {**summaries[0], "runs": summaries}

@@ -36,19 +36,22 @@ class ZeroOrderSearch(Optimizer):
     models beyond scaling denoising steps"), applied to embeddings.
 
     Keep a pivot; sample ``popsize`` neighbours ``pivot + step_size * u``; move the
-    pivot to the best neighbour (``accept: improve`` = only if it beats the pivot,
-    ``always`` = unconditionally). On failure, the step can shrink by
-    ``step_decay`` (1.0 = fixed radius as in the paper).
+    pivot to the best neighbour (``accept: always`` = unconditionally, as in the paper;
+    ``improve`` = only if it beats the pivot). A generation whose best neighbour does
+    not beat the pivot is a failure, after which the step shrinks by ``step_decay``
+    (1.0 = fixed radius, as in the paper).
 
-    ``neighborhood``: ``gaussian`` (u ~ N(0, I)) or ``sphere`` (u uniform on the
-    sphere of radius sqrt(d), i.e. same expected norm as gaussian).
+    ``neighborhood``: ``sphere`` (default, as in the paper: u uniform on the sphere of
+    radius sqrt(d)) or ``gaussian`` (u ~ N(0, I), same expected norm). The paper's
+    neighbourhood radius is therefore lambda = step_size * sqrt(d): every neighbour
+    lies at distance exactly lambda from the pivot (sphere), or about lambda (gaussian).
     The first generation also evaluates the pivot itself so its fitness is known.
     """
 
     param_names = ("step_size", "popsize", "neighborhood", "accept", "step_decay", "min_step")
 
-    def __init__(self, dim, x0=None, seed=0, step_size=0.1, popsize=8, neighborhood="gaussian",
-                 accept="improve", step_decay=1.0, min_step=1e-4, **kw):
+    def __init__(self, dim, x0=None, seed=0, step_size=0.1, popsize=8, neighborhood="sphere",
+                 accept="always", step_decay=1.0, min_step=1e-4, **kw):
         super().__init__(dim, x0, seed, **kw)
         if neighborhood not in ("gaussian", "sphere") or accept not in ("improve", "always"):
             raise ValueError("zero_order: neighborhood gaussian|sphere, accept improve|always")
@@ -75,15 +78,19 @@ class ZeroOrderSearch(Optimizer):
         else:
             Xn, fn = X, fitness
         i = int(np.argmax(fn))
-        if self.accept == "always" or fn[i] > self.pivot_f:
-            self.pivot, self.pivot_f = Xn[i].copy(), float(fn[i])
-        else:
+        improved = fn[i] > self.pivot_f
+        if not improved:
             self.step_size = max(self.min_step, self.step_size * self.step_decay)
+        if self.accept == "always" or improved:
+            self.pivot, self.pivot_f = Xn[i].copy(), float(fn[i])
         self._track(X, fitness)
 
     @property
     def center(self):
         return self.pivot
+
+    def generation_sizes(self):
+        return self.popsize + 1, self.popsize  # the first generation also evaluates the pivot
 
     def info(self):
         return {"step_size": self.step_size, "pivot_fitness": self.pivot_f}

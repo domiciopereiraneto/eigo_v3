@@ -170,3 +170,31 @@ def test_batch_compare_and_tuning(toy_cfg, tmp_path):
     assert len(study.trials) == 3 and (tmp_path / "study" / "best_config.yaml").exists()
     study = run_tuning(cfg, tmp_path / "study")  # resume: target already reached
     assert len(study.trials) == 3
+
+
+def test_diffusiondb_loader(tmp_path, monkeypatch):
+    import huggingface_hub
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from eigo.config import DatasetConfig
+    from eigo.experiment.datasets import load_prompts
+
+    path = tmp_path / "metadata.parquet"
+    pq.write_table(pa.table({
+        "prompt": ["a cat", "a dog", "a cat", "  ", "nsfw prompt", "a bird"],
+        "prompt_nsfw": [0.01, 0.02, 0.01, 0.0, 0.9, 0.03],
+        "image_nsfw": [0.1, 0.2, 2.0, 0.0, 0.5, 0.3],
+    }), path)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *a, **k: str(path))
+
+    items = load_prompts(DatasetConfig(name="diffusiondb"))  # dedup, drop empty, prompt_nsfw < 0.1
+    assert [it["prompt"] for it in items] == ["a cat", "a dog", "a bird"]
+    assert items[0]["n_images"] == 2
+    no_filter = load_prompts(DatasetConfig(name="diffusiondb", options={"max_prompt_nsfw": None}))
+    assert len(no_filter) == 4
+    # "a cat" has a safety-blurred image (image_nsfw = 2.0)
+    strict = load_prompts(DatasetConfig(name="diffusiondb", options={"max_image_nsfw": 2.0}))
+    assert [it["prompt"] for it in strict] == ["a dog", "a bird"]
+    assert len(load_prompts(DatasetConfig(name="diffusiondb", shuffle=True, limit=2))) == 2
+    with pytest.raises(KeyError):
+        load_prompts(DatasetConfig(name="diffusiondb", options={"bogus": 1}))

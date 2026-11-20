@@ -93,8 +93,10 @@ def cmd_compare(args):
     from .reporting import compare_batches
 
     out = Path(args.out or "comparison")
-    table = compare_batches(args.dirs, out, args.labels)
-    cols = [c for c in table.columns if c in ("fitness_best_mean", "fitness_improvement_mean", "time_per_prompt_mean_s")]
+    table = compare_batches(args.dirs, out, args.labels, match=args.match)
+    cols = [c for c in table.columns if c in ("fitness_matched_best_mean", "fitness_matched_best_ci95_low",
+                                              "fitness_matched_best_ci95_high", "nfe_equiv_per_eval",
+                                              "time_per_prompt_mean_s")]
     print(table[cols].to_string())
 
 
@@ -104,7 +106,7 @@ def cmd_list(args):
 
     for reg in (BACKENDS, OPTIMIZERS, OBJECTIVES):
         print(f"{reg.kind}s: {', '.join(reg.names())}")
-    print("datasets: parti, drawbench, file (.txt/.csv/.tsv/.jsonl/.json)")
+    print("datasets: parti, drawbench, diffusiondb, file (.txt/.csv/.tsv/.jsonl/.json)")
 
 
 def main(argv=None):
@@ -118,7 +120,7 @@ def main(argv=None):
 
     p = sub.add_parser("batch", help="optimise every prompt of a dataset")
     _common(p)
-    p.add_argument("--dataset", help="parti | drawbench | path to a prompt file")
+    p.add_argument("--dataset", help="parti | drawbench | diffusiondb | path to a prompt file")
     p.add_argument("--limit", type=int)
     p.add_argument("--categories", nargs="+")
     p.add_argument("--shard", help="k/n: process prompts with index %% n == k (for multi-GPU)")
@@ -137,6 +139,8 @@ def main(argv=None):
     p.add_argument("dirs", nargs="+")
     p.add_argument("--labels", nargs="+")
     p.add_argument("-o", "--out")
+    p.add_argument("--match", choices=["evaluations", "nfe"], default="evaluations",
+                   help="common budget for the comparison: evaluation count (default) or NFE-equivalents")
     p.set_defaults(fn=cmd_compare)
 
     p = sub.add_parser("list", help="list available backends / optimisers / objectives")

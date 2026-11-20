@@ -58,6 +58,9 @@ class Objective(ABC):
     type: str = "base"
     default_range: Tuple[float, float] = (0.0, 1.0)
     differentiable: bool = True
+    #: True for scorers that compare each image with the unmodified-prompt image of the
+    #: same seed (see ``ReferenceObjective``).
+    uses_reference: bool = False
 
     def __init__(self, spec: ObjectiveSpec, device: str, dtype: str = "float16"):
         self.spec = spec
@@ -70,7 +73,9 @@ class Objective(ABC):
     def _score(self, images: torch.Tensor, prompt: str) -> torch.Tensor:
         ...
 
-    def score(self, images: torch.Tensor, prompt: str) -> torch.Tensor:
+    def score(self, images: torch.Tensor, prompt: str, seeds=None) -> torch.Tensor:
+        """``seeds``: initial-noise seed of each image (used by reference scorers)."""
+        self._seeds = None if seeds is None else [int(s) for s in seeds]
         images = images.to(self.device)
         if torch.is_grad_enabled() and images.requires_grad:
             return self._score(images, prompt).float().reshape(-1)
@@ -114,3 +119,41 @@ def hf_clip_image_features(model, pixels: torch.Tensor, dtype) -> torch.Tensor:
 
 def resolve_device(spec: ObjectiveSpec, default: Optional[str]) -> str:
     return spec.device or default or ("cuda:0" if torch.cuda.is_available() else "cpu")
+
+
+class ReferenceObjective(Objective):
+    """Scores each image against the baseline (unmodified-prompt) image rendered from
+    the same initial noise. The evaluator registers baseline images with
+    ``set_reference`` (per prompt and seed) before scoring."""
+
+    uses_reference = True
+
+    def __init__(self, spec: ObjectiveSpec, device: str, dtype: str = "float16"):
+        super().__init__(spec, device, dtype)
+        self._ref_prompt: Optional[str] = None
+        self._ref: dict = {}
+
+    @abstractmethod
+    def features(self, images: torch.Tensor) -> torch.Tensor:
+        """(B, 3, H, W) in [0, 1] -> (B, D) features."""
+
+    @abstractmethod
+    def compare(self, feats: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+        """(B, D), (B, D) -> (B,) score."""
+
+    def has_reference(self, prompt: str, seeds) -> bool:
+        return self._ref_prompt == prompt and all(int(s) in self._ref for s in seeds)
+
+    def set_reference(self, prompt: str, seeds, images: torch.Tensor) -> None:
+        if self._ref_prompt != prompt:
+            self._ref_prompt, self._ref = prompt, {}
+        with torch.no_grad():
+            feats = self.features(images.to(self.device).float()).float()
+        for s, f in zip(seeds, feats):
+            self._ref.setdefault(int(s), f.detach())
+
+    def _score(self, images, prompt):
+        if self._seeds is None or not self.has_reference(prompt, self._seeds):
+            raise RuntimeError(f"{self.type}: no baseline reference for this prompt/seed")
+        ref = torch.stack([self._ref[s] for s in self._seeds])
+        return self.compare(self.features(images.float()).float(), ref)

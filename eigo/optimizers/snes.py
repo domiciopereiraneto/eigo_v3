@@ -1,4 +1,12 @@
-"""SNES - Separable Natural Evolution Strategies (Schaul, Glasmachers & Schmidhuber 2011)."""
+"""SNES - Separable Natural Evolution Strategies (Schaul, Glasmachers & Schmidhuber 2011).
+
+Note on high dimensions: the default step-size learning rate is (3 + ln d) / (5 sqrt d),
+about 0.012 for d = 59k (SD 1.5 token embeddings). Over the tens of generations of a
+typical budget the per-coordinate sigma changes by only a few percent (within +-6% after
+15 generations of popsize 16 at d = 59k), so the search is effectively a
+fixed-step-size ES around a moving mean and ``sigma0`` dominates the results (see the
+note in ``cmaes.py``). Raise ``lr_sigma`` explicitly if adaptation should matter.
+"""
 
 from __future__ import annotations
 

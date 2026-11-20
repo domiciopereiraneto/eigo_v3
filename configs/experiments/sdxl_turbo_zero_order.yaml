@@ -1,0 +1,41 @@
+# SDXL-Turbo (1 step, no CFG, 512 px)  x  zero-order search (Ma et al. 2025)
+# One of the configs/pairs/<model>_<optimizer>.yaml grid: every file shares the objectives,
+# seeds, held-out seeds, prompts and (NFE-matched) budget, so runs are comparable with
+#   eigo compare runs/sdxl_turbo_sep_cmaes runs/sdxl_turbo_snes ... --labels ...  (add --match nfe with adamw)
+# Every parameter with its allowed values: configs/reference.yaml
+experiment:
+  name: sdxl_turbo_zero_order
+  output_dir: runs
+  save_images: generation_best   # best | generation_best | all
+  checkpoint_every: 1
+
+backend:
+  name: sdxl
+  model_id: stabilityai/sdxl-turbo   # "turbo" in the id -> 1 step, guidance 0, 512 px, trailing Euler
+  device: cuda:0
+  batch_size: 8                  # NFE per image = 1
+
+search_space:
+  components: [prompt_embeds, pooled_prompt_embeds]   # 77 x 2048 tokens + 1280 pooled
+  tokens: all                    # d = 158,976
+  scale_mode: std
+
+optimizer:
+  name: zero_order
+  seed: 42
+  params: {step_size: 0.1, popsize: 15, neighborhood: sphere, accept: always}
+  # neighbourhood radius lambda = step_size x sqrt(d) (per-coordinate scale 0.1, like sigma0 of
+  # the ES); the first generation also evaluates the pivot: 16, then 15 per generation.
+
+objectives:                      # normalization: zscore (default), calibrated on the baseline images
+  items:
+    - {type: imagereward, weight: 1.0}
+    - {type: dino_similarity, eval_only: true}   # held-out drift from the original image (1 = none)
+
+evaluation:
+  seeds: [42]                    # initial noise used during the search
+  test_seeds: [43, 44]           # held-out noise: best and baseline are re-scored on these
+
+dataset: {name: parti, limit: 20}   # eigo batch only
+
+budget: {max_evaluations: 256}   # 16 + 16 generations x 15

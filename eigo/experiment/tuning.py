@@ -33,6 +33,7 @@ import pandas as pd
 
 from ..config import Config, config_from_dict, set_by_path
 from ..utils import slugify, write_json
+from .calibration import calibrate
 from .datasets import load_prompts
 from .runner import Context, PromptRun
 
@@ -90,6 +91,23 @@ def trial_config(cfg: Config, params: Dict[str, Any]) -> Config:
     return config_from_dict(data)
 
 
+def _norm_prompt(p: str) -> str:
+    return " ".join(str(p).lower().split())
+
+
+def check_disjoint_from_evaluation(cfg: Config, tuning_prompts: List[Dict]) -> None:
+    """Tuning on prompts that are later used for evaluation leaks the test set: refuse."""
+    if cfg.dataset.name is None and cfg.dataset.path is None:
+        return  # no evaluation dataset configured
+    evaluation = {_norm_prompt(it["prompt"]) for it in load_prompts(cfg.dataset)}
+    shared = [it["prompt"] for it in tuning_prompts if _norm_prompt(it["prompt"]) in evaluation]
+    if shared:
+        raise ValueError(
+            f"{len(shared)} of {len(tuning_prompts)} tuning prompts are also in the evaluation dataset "
+            f"({cfg.dataset.name or cfg.dataset.path}), e.g. {shared[:3]}. Use disjoint prompt sets: e.g. the "
+            "same shuffle/seed with tuning.dataset.limit = k and dataset.start = k, or a different dataset.")
+
+
 def run_tuning(cfg: Config, study_dir) -> "optuna.Study":  # noqa: F821
     import optuna
     import warnings
@@ -103,6 +121,11 @@ def run_tuning(cfg: Config, study_dir) -> "optuna.Study":  # noqa: F821
     if fixed:
         raise ValueError(f"Cannot tune {fixed}: models are loaded once per study. Tune optimizer, "
                          "search_space, evaluation or budget keys, or run separate studies.")
+    prompts: List[Dict] = ([{"id": i, "prompt": p} for i, p in enumerate(t.prompts)] if t.prompts
+                           else load_prompts(t.dataset))
+    if not prompts:
+        raise ValueError("No tuning prompts (set tuning.prompts or tuning.dataset)")
+    check_disjoint_from_evaluation(cfg, prompts)
     study_dir = Path(study_dir)
     study_dir.mkdir(parents=True, exist_ok=True)
     cfg.save(study_dir / "config.yaml")
@@ -120,12 +143,9 @@ def run_tuning(cfg: Config, study_dir) -> "optuna.Study":  # noqa: F821
     study = optuna.create_study(study_name=t.study_name, storage=storage, sampler=_sampler(optuna, cfg),
                                 pruner=pruner, direction="maximize", load_if_exists=True)
 
-    prompts: List[Dict] = ([{"id": i, "prompt": p} for i, p in enumerate(t.prompts)] if t.prompts
-                           else load_prompts(t.dataset))
-    if not prompts:
-        raise ValueError("No tuning prompts (set tuning.prompts or tuning.dataset)")
     write_json(study_dir / "prompts.json", prompts)
     ctx = Context(cfg)
+    cfg = calibrate(cfg, ctx, [it["prompt"] for it in prompts], study_dir / "calibration.json")
 
     def objective(trial):
         params = {path: _suggest(trial, path, spec) for path, spec in t.search_space.items()}

@@ -33,6 +33,10 @@ class ExperimentConfig:
     # Count the unmodified prompt embedding (evaluated before search) as a candidate
     # for the returned best solution.
     baseline_counts_as_best: bool = True
+    # Independent optimiser runs per prompt (optimizer.seed + r for run r). Run 0 is
+    # stored in the usual directory, run r >= 1 in "<dir>__runXX". Reports average
+    # over runs per prompt before aggregating over prompts.
+    n_runs: int = 1
     verbose: bool = True
 
 
@@ -91,12 +95,24 @@ class ObjectiveSpec:
     range: Optional[List[float]] = None  # [lo, hi] for range normalisation
     mean: Optional[float] = None  # for zscore normalisation
     std: Optional[float] = None
+    # Held-out scorer: computed, logged and reported, but not part of the fitness.
+    # A weight of 0 has the same effect.
+    eval_only: bool = False
     params: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def optimised(self) -> bool:
+        return not self.eval_only and self.weight != 0
 
 
 @dataclass
 class ObjectivesConfig:
-    normalization: str = "range"  # range | zscore | none
+    # zscore: (s - mean) / std. Items without explicit mean/std are calibrated on the
+    # baseline (unmodified-prompt) images of the prompt set before the search.
+    normalization: str = "zscore"  # zscore | range | none
+    # Seeds of the calibration renders; null = evaluation.seeds, extended with the next
+    # unused seeds until the prompt set gives at least 8 baseline images.
+    calibration_seeds: Optional[List[int]] = None
     device: Optional[str] = None  # default device for all scorers (backend device if None)
     dtype: str = "float16"
     items: List[ObjectiveSpec] = field(default_factory=lambda: [ObjectiveSpec()])
@@ -114,17 +130,23 @@ class EvaluationConfig:
     # Initial-noise seeds. Every candidate is rendered from the same noise; with
     # several seeds the fitness is the mean over seeds.
     seeds: List[int] = field(default_factory=lambda: [0])
+    # Held-out seeds (disjoint from `seeds`): after the search the best and baseline
+    # embeddings are re-rendered and scored on them; reported separately as "test".
+    test_seeds: List[int] = field(default_factory=list)
 
 
 @dataclass
 class DatasetConfig:
-    name: Optional[str] = None  # parti | drawbench | file
+    name: Optional[str] = None  # parti | drawbench | diffusiondb | file
     path: Optional[str] = None  # for name=file (.txt/.csv/.tsv/.jsonl)
     categories: Optional[List[str]] = None
     limit: Optional[int] = None
     start: int = 0
     shuffle: bool = False
     seed: int = 0
+    # Dataset-specific options, e.g. for diffusiondb:
+    # {subset: 2m | large, max_prompt_nsfw: 0.1, max_image_nsfw: null}
+    options: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -174,7 +196,21 @@ class Config:
     def fingerprint(self, exclude: tuple = ("budget", "experiment", "tuning", "dataset")) -> str:
         """Hash of the settings that define *what* a run computes (not how long)."""
         d = {k: v for k, v in self.to_dict().items() if k not in exclude}
+        _drop_new_defaults(d)
         return hashlib.sha1(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+def _drop_new_defaults(d: Dict[str, Any]) -> None:
+    """Remove fields added after v2.0 while they hold their default value, so that the
+    fingerprints (and thus checkpoints) of existing runs stay valid."""
+    if "evaluation" in d and not d["evaluation"].get("test_seeds"):
+        d["evaluation"].pop("test_seeds", None)
+    if "objectives" in d:
+        if d["objectives"].get("calibration_seeds") is None:
+            d["objectives"].pop("calibration_seeds", None)
+        for item in d["objectives"].get("items", []):
+            if not item.get("eval_only"):
+                item.pop("eval_only", None)
 
 
 # ---------------------------------------------------------------------- parsing

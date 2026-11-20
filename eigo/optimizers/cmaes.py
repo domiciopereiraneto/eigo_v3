@@ -1,4 +1,20 @@
-"""CMA-ES (full covariance, via pycma) and sep-CMA-ES (diagonal, own implementation)."""
+"""CMA-ES (full covariance, via pycma) and sep-CMA-ES (diagonal, own implementation).
+
+Note on high dimensions: the learning rates of the step size (c_sigma ~ mu_eff / d) and
+of the covariance (c_1, c_mu ~ 1/d^2, or ~ 1/d for sep-CMA-ES) shrink with the
+dimension. For raw prompt embeddings (d ~ 10^4-10^5) and the short budgets used here
+(tens of generations), sigma and C barely move from their initial values: the method
+behaves like a (mu/mu_w, lambda)-ES with a fixed isotropic step size, and ``sigma0``
+dominates the results. Example, sep-CMA-ES at d = 59,136 (SD 1.5), popsize 16:
+c_sigma = 1.2e-4, c_1 = 1.1e-5, c_mu = 3.4e-5, so over 15 generations sigma can change
+by at most a factor 1.002 and C stays at 1.000. Tune ``sigma0`` (and consider
+``search_space.projection_dim``) rather than expecting the adaptation to correct it.
+
+Bounds (``search_space.bound``): CMA-ES passes them to pycma (``BoundTransform``);
+sep-CMA-ES evaluates the repaired (clipped) sample, updates with the unrepaired one and
+penalises the fitness by ``bound_penalty * ||x - repair(x)||^2`` (Hansen et al. 2009).
+In both cases ``ask`` returns feasible points, so nothing is clipped silently later.
+"""
 
 from __future__ import annotations
 
@@ -30,6 +46,7 @@ class CMAES(Optimizer):
     """
 
     param_names = ("sigma0", "popsize", "max_dim", "cma_options")
+    handles_bounds = True
 
     def __init__(self, dim, x0=None, seed=0, sigma0=0.2, popsize=None, max_dim=4096, cma_options=None, **kw):
         super().__init__(dim, x0, seed, **kw)
@@ -40,6 +57,8 @@ class CMAES(Optimizer):
                              f"search_space.projection_dim, or raise optimizer.params.max_dim (now {max_dim}).")
         opts = {"popsize": popsize or default_popsize(dim), "seed": seed + 1, "verbose": -9,
                 "randn": _GeneratorRandn(self.rng), "CMA_diagonal": False}
+        if self.bound is not None:
+            opts["bounds"] = [-self.bound, self.bound]
         opts.update(cma_options or {})
         self.es = cma.CMAEvolutionStrategy(self.x0.tolist(), float(sigma0), opts)
         self.popsize = self.es.popsize
@@ -54,6 +73,8 @@ class CMAES(Optimizer):
 
     @property
     def center(self):
+        if self.bound is not None:  # phenotype of the mean (inside the bounds)
+            return np.asarray(self.es.result.xfavorite, dtype=np.float64)
         return np.asarray(self.es.mean)
 
     def stop(self):
@@ -68,10 +89,13 @@ class SepCMAES(Optimizer):
     """sep-CMA-ES (Ros & Hansen 2008): CMA-ES restricted to a diagonal covariance,
     with the learning rates scaled up by (d+2)/3. O(d) memory and time."""
 
-    param_names = ("sigma0", "popsize")
+    param_names = ("sigma0", "popsize", "bound_penalty")
+    handles_bounds = True
 
-    def __init__(self, dim, x0=None, seed=0, sigma0=0.2, popsize=None, **kw):
+    def __init__(self, dim, x0=None, seed=0, sigma0=0.2, popsize=None, bound_penalty=1.0, **kw):
         super().__init__(dim, x0, seed, **kw)
+        self.bound_penalty = float(bound_penalty)
+        self._raw = None
         n = self.dim
         self.lam = int(popsize or default_popsize(n))
         self.mu = self.lam // 2
@@ -97,11 +121,21 @@ class SepCMAES(Optimizer):
 
     def ask(self):
         z = self.rng.standard_normal((self.lam, self.dim))
-        return self.mean + self.sigma * z * np.sqrt(self.C)
+        X = self.mean + self.sigma * z * np.sqrt(self.C)
+        if self.bound is None:
+            return X
+        self._raw = X  # unrepaired samples drive the update
+        return np.clip(X, -self.bound, self.bound)
 
     def tell(self, X, fitness):
         X = np.asarray(X, dtype=np.float64)
-        order = np.argsort(-np.asarray(fitness))[: self.mu]
+        fitness = np.asarray(fitness, dtype=np.float64)
+        evaluated, rank_f = X, fitness
+        if self.bound is not None and self._raw is not None and self._raw.shape == X.shape:
+            violation = np.sum((self._raw - X) ** 2, axis=1)
+            rank_f = fitness - self.bound_penalty * violation
+            X = self._raw
+        order = np.argsort(-rank_f)[: self.mu]
         y = (X[order] - self.mean) / self.sigma
         yw = self.weights @ y
         self.mean = self.mean + self.sigma * yw
@@ -114,11 +148,12 @@ class SepCMAES(Optimizer):
         self.C = ((1 - self.c1 - self.cmu + (1 - hsig) * self.c1 * self.cc * (2 - self.cc)) * self.C
                   + self.c1 * self.pc ** 2 + self.cmu * rank_mu)
         self.sigma *= math.exp(min(1.0, (self.cs / self.ds) * (ps_norm / self.chi_n - 1)))
-        self._track(X, fitness)
+        self._raw = None
+        self._track(evaluated, fitness)
 
     @property
     def center(self):
-        return self.mean
+        return self.mean if self.bound is None else np.clip(self.mean, -self.bound, self.bound)
 
     def stop(self):
         return not np.isfinite(self.sigma) or self.sigma * np.sqrt(self.C.max()) < 1e-12

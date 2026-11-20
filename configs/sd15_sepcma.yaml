@@ -22,12 +22,12 @@ search_space:
   step_scale: 1.0                # multiplier of that unit
 
 optimizer:
-  name: sep_cmaes                # cmaes | sep_cmaes | snes | ga | cosyne | random | zero_order | adamw
+  name: sep_cmaes                # cmaes | sep_cmaes | snes | ga | cosyne | cosyne_elitist | random | zero_order | noise_best_of_n | adamw
   seed: 42
   params: {sigma0: 0.1, popsize: 16}   # sep_cmaes: sigma0 = initial step size, popsize = candidates/generation
 
 objectives:
-  normalization: range           # range | zscore | none
+  normalization: range           # zscore (default, calibrated on baseline images) | range | none
                                  # range: fitness = sum_i w_i (s_i - lo_i)/(hi_i - lo_i) / sum_i |w_i|
   items:                         # type: aesthetic | clipscore | pickscore | hpsv2 | imagereward
     #- {type: aesthetic, variant: laion_v2, weight: 1.0}   # variant: laion_v2 | laion_v1 | sac

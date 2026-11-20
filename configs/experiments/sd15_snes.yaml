@@ -1,0 +1,42 @@
+# Stable Diffusion 1.5 (50 steps, CFG 7.5)  x  SNES (Schaul et al. 2011)
+# One of the configs/pairs/<model>_<optimizer>.yaml grid: every file shares the objectives,
+# seeds, held-out seeds, prompts and (NFE-matched) budget, so runs are comparable with
+#   eigo compare runs/sd15_sep_cmaes runs/sd15_snes ... --labels ...  (add --match nfe with adamw)
+# Every parameter with its allowed values: configs/reference.yaml
+experiment:
+  name: sd15_snes
+  output_dir: runs
+  save_images: generation_best   # best | generation_best | all
+  checkpoint_every: 1
+
+backend:
+  name: sd
+  model_id: stable-diffusion-v1-5/stable-diffusion-v1-5
+  device: cuda:0
+  num_inference_steps: 50        # NFE per image = 50 x 2 (CFG) = 100
+  guidance_scale: 7.5
+  scheduler: dpmpp_2m            # ddim | euler | dpmpp_2m | pndm | heun (deterministic only)
+  batch_size: 8
+
+search_space:
+  tokens: all                    # 77 x 768 CLIP token embeddings: d = 59,136
+  scale_mode: std                # 1 genotype unit = 1 std of the base embedding
+
+optimizer:
+  name: snes
+  seed: 42
+  params: {sigma0: 0.1, popsize: 16}   # also: lr_mean (1.0), lr_sigma (auto), antithetic (false)
+  # As for sep-CMA-ES, step-size adaptation is slow at this dimension: sigma0 dominates.
+
+objectives:                      # normalization: zscore (default), calibrated on the baseline images
+  items:
+    - {type: imagereward, weight: 1.0}
+    - {type: dino_similarity, eval_only: true}   # held-out drift from the original image (1 = none)
+
+evaluation:
+  seeds: [42]                    # initial noise used during the search
+  test_seeds: [43, 44]           # held-out noise: best and baseline are re-scored on these
+
+dataset: {name: parti, limit: 20}   # eigo batch only
+
+budget: {max_evaluations: 256}   # 16 generations x 16

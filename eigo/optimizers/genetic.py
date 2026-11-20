@@ -1,8 +1,10 @@
-"""Real-valued genetic algorithm and CoSyNE.
+"""Real-valued genetic algorithm, CoSyNE and an elitist CoSyNE variant.
 
-Both are elitist and generational: after the first generation, ``ask`` only
-returns the new (non-elite) individuals, so elites are never re-evaluated
-(evaluations are deterministic given the fixed noise seeds).
+``ga`` and ``cosyne_elitist`` are elitist and generational: after the first
+generation ``ask`` only returns the new (non-elite) individuals, so elites are never
+re-evaluated (evaluations are deterministic given the fixed noise seeds).
+``cosyne`` follows Gomez et al. (2008): permutation also recombines the parents,
+so the whole population is re-evaluated every generation.
 """
 
 from __future__ import annotations
@@ -41,6 +43,30 @@ def gaussian_mutation(rng, X: np.ndarray, rate: float, std: float) -> np.ndarray
     return X + mask * rng.normal(0.0, std, size=X.shape)
 
 
+def cauchy_mutation(rng, X: np.ndarray, rate: float, scale: float) -> np.ndarray:
+    mask = rng.random(X.shape) < rate
+    return X + mask * scale * rng.standard_cauchy(size=X.shape)
+
+
+def permute_columns(rng, block: np.ndarray, prob) -> np.ndarray:
+    """Independently per column, shuffle the entries marked with probability ``prob``
+    (a scalar or an (n, 1) / (n, d) array) among themselves; unmarked entries stay."""
+    n, d = block.shape
+    if n < 2:
+        return block.copy()
+    marked = rng.random((n, d)) < prob
+    keys = rng.random((n, d))
+    idx = np.broadcast_to(np.arange(n)[:, None], (n, d))
+    # Per column: marked rows in index order (targets) receive the marked rows in
+    # random order (sources); unmarked rows map to themselves.
+    target = np.argsort(np.where(marked, idx, n + idx), axis=0, kind="stable")
+    source = np.argsort(np.where(marked, keys, 2.0 + idx), axis=0, kind="stable")
+    cols = np.broadcast_to(np.arange(d)[None], (n, d))
+    out = np.empty_like(block)
+    out[target, cols] = block[source, cols]
+    return out
+
+
 class _Elitist(Optimizer):
     def _init_population(self, popsize, init_std, include_x0):
         pop = self.x0 + init_std * self.rng.standard_normal((popsize, self.dim))
@@ -50,6 +76,9 @@ class _Elitist(Optimizer):
 
     def _make_offspring(self, n: int) -> np.ndarray:
         raise NotImplementedError
+
+    def generation_sizes(self):
+        return self.popsize, self.popsize - self.n_elite  # elites are not re-evaluated
 
     def ask(self):
         if self.fitness is None:  # first generation: evaluate everybody
@@ -78,7 +107,7 @@ class _Elitist(Optimizer):
     def info(self):
         if self.fitness is None:
             return {}
-        return {"pop_diversity": float(self.population.std(axis=0).mean())}
+        return {"pop_diversity": float(self.population.std(axis=0, ddof=1).mean())}
 
 
 @OPTIMIZERS.register("ga", "genetic")
@@ -111,9 +140,9 @@ class GeneticAlgorithm(_Elitist):
         return gaussian_mutation(self.rng, child, self.mutation_rate, self.mutation_std)
 
 
-@OPTIMIZERS.register("cosyne")
-class CoSyNE(_Elitist):
-    """CoSyNE - Cooperative Synapse NeuroEvolution (Gomez, Schmidhuber & Miikkulainen 2008).
+@OPTIMIZERS.register("cosyne_elitist")
+class CoSyNEElitist(_Elitist):
+    """Elitist CoSyNE variant (the pre-2.1 ``cosyne`` of eigo).
 
     Each generation the top ``elite_ratio`` of the population is kept; the rest
     is replaced by offspring of the elite (crossover + mutation); then every
@@ -151,17 +180,107 @@ class CoSyNE(_Elitist):
         return self._permute(child)
 
     def _permute(self, child):
-        n, d = child.shape
-        if n < 2:
-            return child
-        marked = self.rng.random((n, d)) < self.permute_prob
-        keys = self.rng.random((n, d))
-        idx = np.broadcast_to(np.arange(n)[:, None], (n, d))
-        # Per column: marked rows in index order (targets) receive the marked
-        # rows in random order (sources); unmarked rows map to themselves.
-        target = np.argsort(np.where(marked, idx, n + idx), axis=0, kind="stable")
-        source = np.argsort(np.where(marked, keys, 2.0 + idx), axis=0, kind="stable")
-        cols = np.broadcast_to(np.arange(d)[None], (n, d))
-        out = np.empty_like(child)
-        out[target, cols] = child[source, cols]
-        return out
+        return permute_columns(self.rng, child, self.permute_prob)
+
+
+@OPTIMIZERS.register("cosyne")
+class CoSyNE(Optimizer):
+    """CoSyNE - Cooperative Synapse NeuroEvolution (Gomez, Schmidhuber & Miikkulainen 2008).
+
+    The population is an (m, d) matrix whose column j is the subpopulation of weight j;
+    row i is a complete genotype. Each generation (Algorithm 1 of the paper):
+
+    1. evaluate all m genotypes (the whole population, every generation);
+    2. sort by fitness; the top ``elite_ratio`` (25%) are the parents;
+    3. parents produce as many offspring by 1-point crossover and Cauchy mutation
+       (each weight mutated with probability ``mutation_rate`` = 0.3, scale
+       ``mutation_scale``, alias ``mutation_std``); the offspring replace the worst rows, i.e. the worst
+       weights of every subpopulation;
+    4. every subpopulation is permuted among the non-offspring rows (elites
+       included). Each weight joins its column's permutation with probability
+       ``permute_prob``: a number in [0, 1], or ``"fitness"`` for
+       p = 1 - (f - f_min) / (f_max - f_min) with f the fitness of the weight's
+       genotype (the best genotype keeps its weights, the worst is fully permuted).
+    """
+
+    param_names = ("popsize", "elite_ratio", "mutation_rate", "mutation_scale", "mutation_std", "mutation",
+                   "init_std", "permute_prob", "include_x0")
+
+    def __init__(self, dim, x0=None, seed=0, popsize=32, elite_ratio=0.25, mutation_rate=0.3, mutation_scale=None,
+                 mutation_std=None, mutation="cauchy", init_std=0.2, permute_prob="fitness", include_x0=False, **kw):
+        super().__init__(dim, x0, seed, **kw)
+        if mutation_scale is not None and mutation_std is not None:
+            raise ValueError("cosyne: give mutation_scale or its alias mutation_std, not both")
+        mutation_scale = next((v for v in (mutation_scale, mutation_std) if v is not None), 0.1)
+        self.popsize = int(popsize)
+        self.n_parents = max(2, int(round(elite_ratio * self.popsize)))
+        if self.popsize - self.n_parents < 2:
+            raise ValueError("cosyne: popsize too small for elite_ratio (need >= 2 non-offspring rows)")
+        if mutation not in ("cauchy", "gaussian"):
+            raise ValueError("cosyne: mutation must be cauchy | gaussian")
+        if not (permute_prob == "fitness" or (isinstance(permute_prob, (int, float))
+                                              and 0.0 <= float(permute_prob) <= 1.0)):
+            raise ValueError("cosyne: permute_prob must be a number in [0, 1] or 'fitness'")
+        self.mutation_rate, self.mutation_scale = float(mutation_rate), float(mutation_scale)
+        self.mutation, self.permute_prob = mutation, permute_prob
+        self.version = 2  # Gomez et al. 2008 (whole population re-evaluated)
+        self.population = self.x0 + float(init_std) * self.rng.standard_normal((self.popsize, self.dim))
+        if include_x0:
+            self.population[0] = self.x0
+
+    def ask(self):
+        return self.population.copy()
+
+    def _offspring(self, parents: np.ndarray, n: int) -> np.ndarray:
+        kids = []
+        while len(kids) < n:
+            a, b = self.rng.choice(len(parents), size=2, replace=False)
+            cut = int(self.rng.integers(1, self.dim)) if self.dim > 1 else 1
+            pa, pb = parents[a], parents[b]
+            kids.append(np.concatenate([pa[:cut], pb[cut:]]))
+            kids.append(np.concatenate([pb[:cut], pa[cut:]]))
+        child = np.stack(kids[:n])
+        if self.mutation == "cauchy":
+            return cauchy_mutation(self.rng, child, self.mutation_rate, self.mutation_scale)
+        return gaussian_mutation(self.rng, child, self.mutation_rate, self.mutation_scale)
+
+    def _permute(self, block: np.ndarray, prob=None) -> np.ndarray:
+        """Per-column permutation of ``block`` (default probability: numeric
+        ``permute_prob``, or 1.0 when it is fitness-based and no fitness is given)."""
+        if prob is None:
+            prob = 1.0 if self.permute_prob == "fitness" else float(self.permute_prob)
+        return permute_columns(self.rng, block, prob)
+
+    def tell(self, X, fitness):
+        X = np.asarray(X, dtype=np.float64)
+        fitness = np.asarray(fitness, dtype=np.float64)
+        self._track(X, fitness)
+        order = np.argsort(-fitness, kind="stable")
+        pop, fit = X[order], fitness[order]
+        n_off = self.n_parents
+        kept, kept_f = pop[: self.popsize - n_off], fit[: self.popsize - n_off]
+        offspring = self._offspring(pop[: self.n_parents], n_off)
+        if self.permute_prob == "fitness":
+            ok = np.isfinite(kept_f)  # failed renders (-inf) are always permuted
+            prob = np.ones_like(kept_f)
+            if ok.any():
+                lo, hi = kept_f[ok].min(), kept_f[ok].max()
+                if hi > lo:
+                    prob[ok] = 1.0 - (kept_f[ok] - lo) / (hi - lo)
+            prob = prob[:, None]
+        else:
+            prob = float(self.permute_prob)
+        self.population = np.concatenate([self._permute(kept, prob), offspring])
+
+    @property
+    def center(self):
+        return self.best_x if self.best_x is not None else self.x0
+
+    def info(self):
+        return {"pop_diversity": float(self.population.std(axis=0, ddof=1).mean())}
+
+    def load_state_dict(self, state):
+        if state.get("version") != 2:
+            raise RuntimeError("This checkpoint was written by the pre-2.1 elitist CoSyNE. Set "
+                               "optimizer.name: cosyne_elitist to resume it.")
+        super().load_state_dict(state)

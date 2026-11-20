@@ -37,6 +37,10 @@ experiment:
                                  # false: ignore existing checkpoints and start over
   baseline_counts_as_best: true  # true: the unmodified prompt can be returned as the best solution
                                  # false: the best is always a searched candidate
+  n_runs: 1                      # independent optimiser runs per prompt (seeds optimizer.seed + r). Run 0 is
+                                 #   stored as usual, run r >= 1 in "<prompt dir>__runXX"; reports average the
+                                 #   runs of a prompt before aggregating over prompts (needed for the
+                                 #   statistics of `eigo compare` to reflect optimiser variance)
   verbose: true                  # print per-generation progress, scores and ETA
 
 
@@ -102,7 +106,9 @@ search_space:
                                  #            (step sizes comparable across models/components)
                                  # absolute - one genotype unit = step_scale in raw embedding units
   step_scale: 1.0                # multiplier of the unit above (float > 0)
-  bound: null                    # null = unbounded; float b = clip every genotype coordinate to [-b, b]
+  bound: null                    # null = unbounded; float b = keep every genotype coordinate in [-b, b]:
+                                 #   cmaes passes the bounds to pycma, sep_cmaes repairs + penalises (see
+                                 #   bound_penalty); for other optimisers genotypes are clipped when decoded
 
 
 # -----------------------------------------------------------------------------
@@ -110,6 +116,12 @@ search_space:
 # -----------------------------------------------------------------------------
 # popsize = candidates evaluated per generation. When null it defaults to
 # 4 + floor(3 ln(dim)) (e.g. 36 for dim 59k). Unknown params are an error.
+#
+# High dimensions: at d ~ 10^4-10^5 (raw embeddings) with short budgets (tens of
+# generations) the adaptation of sigma and C in cmaes / sep_cmaes / snes is negligible
+# (sep_cmaes at d = 59k, popsize 16: sigma changes by at most x1.002 and C stays 1.000
+# over 15 generations; snes sigma within +-6%). These methods then behave like a
+# fixed-step ES and sigma0 dominates the results: tune sigma0 (or use projection_dim).
 optimizer:
   name: cmaes                    # see the list below
   seed: 0                        # random seed of the optimizer (int)
@@ -124,6 +136,8 @@ optimizer:
   # sep_cmaes (aliases sepcma, sep-cma-es) - diagonal CMA-ES, O(dim). Suited to the full 59k+ dims.
   #   sigma0: 0.2          initial step size
   #   popsize: null
+  #   bound_penalty: 1.0   with search_space.bound: fitness penalty per squared distance between a
+  #                        sample and its repaired (clipped) version, which is what gets evaluated
   #
   # snes - Separable Natural Evolution Strategy, O(dim).
   #   sigma0: 0.2          initial per-coordinate step size
@@ -145,16 +159,24 @@ optimizer:
   #   init_std: 0.2        std of the initial population around the original prompt
   #   include_x0: false    put the unmodified prompt (x = 0) in the initial population
   #
-  # cosyne - Cooperative Synapse NeuroEvolution (GA + per-coordinate permutation of offspring).
+  # cosyne - CoSyNE as in Gomez, Schmidhuber & Miikkulainen (2008). Every generation the whole
+  #   population is evaluated; the top elite_ratio are parents; their offspring (1-point crossover +
+  #   mutation) replace the worst rows; then each column is permuted among the non-offspring rows
+  #   (elites included). Costs popsize evaluations per generation.
   #   popsize: 32
-  #   elite_ratio: 0.25    fraction kept each generation
-  #   tournament_size: 2
-  #   crossover: one_point uniform | one_point | arithmetic | blend
-  #   mutation_rate: 0.3
-  #   mutation_std: 0.1
+  #   elite_ratio: 0.25    fraction of parents (= number of offspring replacing the worst rows)
+  #   mutation: cauchy     cauchy | gaussian
+  #   mutation_rate: 0.3   probability that each weight of an offspring is mutated
+  #   mutation_scale: 0.1  scale of the mutation (alias mutation_std)
   #   init_std: 0.2
-  #   permute_prob: 1.0    probability an offspring entry joins its column's permutation, in [0, 1]
+  #   permute_prob: fitness  fitness: p = 1 - (f - f_min) / (f_max - f_min) per genotype (the best keeps
+  #                        its weights); or a number in [0, 1] (1.0 = permute every non-offspring weight)
   #   include_x0: false
+  #
+  # cosyne_elitist - the pre-2.1 eigo variant: the elite (elite_ratio) is kept and never permuted or
+  #   re-evaluated; offspring are permuted among themselves. Params: popsize 32, elite_ratio 0.25,
+  #   tournament_size 2, crossover one_point, mutation_rate 0.3, mutation_std 0.1 (Gaussian),
+  #   init_std 0.2, permute_prob 1.0, include_x0 false.
   #
   # random (aliases random_search, random_sampling) - independent samples around the original prompt.
   #   sigma: 0.2           sampling scale
@@ -162,15 +184,24 @@ optimizer:
   #   distribution: normal normal | uniform
   #
   # zero_order (aliases zo, zero_order_search) - pivot + neighbourhood search (Ma et al. 2025).
-  #   step_size: 0.1       neighbourhood radius
+  #   Defaults follow the paper. The paper's radius is lambda = step_size * sqrt(d): neighbours are
+  #   pivot + step_size * u with |u| = sqrt(d), i.e. exactly lambda away (sphere).
+  #   step_size: 0.1       per-coordinate scale; radius lambda = step_size * sqrt(d)
   #   popsize: 8           neighbours per generation (the first generation also evaluates the pivot)
-  #   neighborhood: gaussian  gaussian | sphere
-  #   accept: improve      improve (move only if better) | always
-  #   step_decay: 1.0      multiply step_size by this after a failed generation (1.0 = fixed)
+  #   neighborhood: sphere sphere (uniform on the radius-lambda sphere) | gaussian (N(0, I), same mean norm)
+  #   accept: always       always (move to the best neighbour) | improve (only if it beats the pivot)
+  #   step_decay: 1.0      multiply step_size by this when no neighbour beats the pivot (1.0 = fixed)
   #   min_step: 0.0001     lower limit of step_size
   #
+  # noise_best_of_n (alias best_of_n) - compute-matched baseline: the prompt embedding stays x0 and
+  #   every candidate is rendered from fresh initial noise (len(evaluation.seeds) new seeds each,
+  #   drawn >= 2^20); returns the best (x0, noise). Same evaluations as the other optimisers; on
+  #   evaluation.test_seeds it scores exactly like the baseline.
+  #   popsize: 16
+  #
   # adamw (alias adam) - gradient-based: back-propagates through the sampler and the reward models.
-  #   One evaluation per step. All objectives must be differentiable.
+  #   One evaluation per step, costing ~3-4x the denoiser passes of a forward evaluation (see the
+  #   cost in summary.json and `eigo compare --match nfe`). Optimised objectives must be differentiable.
   #   lr: 0.05
   #   betas: [0.9, 0.999]
   #   weight_decay: 0.0    pulls the genotype towards 0, i.e. towards the original prompt
@@ -182,17 +213,26 @@ optimizer:
 # -----------------------------------------------------------------------------
 # objectives: how candidates are scored
 # -----------------------------------------------------------------------------
-# fitness = sum_i w_i * norm(s_i) / sum_i |w_i|   (maximised)
+# fitness = sum_i w_i * norm(s_i) / sum_i |w_i|   (maximised, over optimised objectives only)
 objectives:
-  normalization: range           # range  - norm(s) = (s - lo) / (hi - lo), using `range` (or the default range)
-                                 # zscore - norm(s) = (s - mean) / std; every item needs mean and std
+  normalization: zscore          # zscore - norm(s) = (s - mean) / std. Items without explicit mean/std are
+                                 #          calibrated before the search on the baseline (unmodified-prompt)
+                                 #          images of the prompt set (dataset / tuning prompts / the single
+                                 #          prompt), pooled over prompts x calibration seeds (std ddof=1);
+                                 #          stored in calibration.json and reused on resume / larger limits
+                                 # range  - norm(s) = (s - lo) / (hi - lo), using `range` (or the default range)
                                  # none   - raw scores
+  calibration_seeds: null        # seeds of the calibration renders; null = evaluation.seeds, extended with
+                                 #   the next unused seeds (never a test seed) until >= 8 baseline images
   device: null                   # default device of all scorers; null = backend.device
   dtype: float16                 # scorer precision: float16 | bfloat16 | float32
   items:                         # list of objectives (at least one; each name must be unique)
     - type: aesthetic            # aesthetic | clipscore (alias clip) | pickscore | hpsv2 (alias hps) | imagereward
+                                 # | dino_similarity (alias drift)
       name: null                 # key used in logs/CSVs; null = type or type_variant (e.g. aesthetic_laion_v2)
-      weight: 1.0                # weight in the fitness (negative = minimise that score)
+      weight: 1.0                # weight in the fitness (negative = minimise that score; 0 = held out)
+      eval_only: false           # true: held-out scorer - scored, logged and reported (marked "held-out"),
+                                 #   but not part of the fitness and never differentiated
       variant: null              # model variant (type-specific, see below)
       model_id: null             # override the model checkpoint (HF id or path)
       device: null               # override the device for this scorer
@@ -211,6 +251,11 @@ objectives:
   # pickscore     -                               [0, 30]         processor_id: laion/CLIP-ViT-H-14-laion2B-s32B-b79K
   # hpsv2         v2.1 (default) | v2.0           [0, 0.5]        -
   # imagereward   -                               [-2.5, 2.5]     half: false  (true = fp16 BLIP; numerically fragile)
+  # dino_similarity -  (model_id: facebook/dinov2-  [0, 1]          feature: cls (default) | mean (mean patch token)
+  #               small | -base | -large | -giant)
+  #   Drift metric: DINOv2 cosine similarity to the baseline image rendered from the same noise (1 = no
+  #   drift; drift = 1 - score). Use as `{type: dino_similarity, eval_only: true}` to monitor how far
+  #   the optimised image moves from the original, or with a weight as a regulariser.
 
 
 # -----------------------------------------------------------------------------
@@ -218,8 +263,11 @@ objectives:
 # -----------------------------------------------------------------------------
 budget:
   max_evaluations: 100           # candidate evaluations per prompt (baseline not counted; seeds do not
-                                 #   multiply it). A generation only starts if all its candidates fit,
-                                 #   so use a multiple of popsize. null = no limit.
+                                 #   multiply it). A generation only starts if all its candidates fit:
+                                 #   a warning gives the evaluations actually used when the budget is not a
+                                 #   whole number of generations (multiple of popsize; ga / cosyne_elitist:
+                                 #   popsize + k(popsize - elite); zero_order: popsize + 1 + k popsize).
+                                 #   null = no limit.
   max_generations: null          # generations per prompt; null = no limit
   time_limit_s: null             # wall-clock seconds of search per prompt; null = no limit
                                  # at least one of the three must be set
@@ -231,6 +279,10 @@ budget:
 evaluation:
   seeds: [0]                     # every candidate is rendered from the same noise per seed; with several
                                  #   seeds fitness is the mean over seeds (more robust, cost x len(seeds))
+  test_seeds: []                 # held-out seeds (disjoint from seeds): after the search, baseline and best
+                                 #   embeddings are re-rendered and scored on them; reported as test_* in
+                                 #   summary.json, the reports and `eigo compare` (tests over-fitting to the
+                                 #   search noise). [] = off
 
 
 # -----------------------------------------------------------------------------
@@ -238,7 +290,13 @@ evaluation:
 # -----------------------------------------------------------------------------
 # Applied in order: categories -> shuffle -> start -> limit.
 dataset:
-  name: null                     # parti | drawbench | file
+  name: null                     # parti     - Parti Prompts (1.6k, with Category / Challenge)
+                                 # drawbench - DrawBench (200, with Category)
+                                 # diffusiondb - DiffusionDB: prompts written by real Stable Diffusion
+                                 #             users (1.4M unique after the default NSFW filter; no
+                                 #             categories; ~12 s to load; use shuffle: true for a
+                                 #             random sample, otherwise the first prompts are taken)
+                                 # file      - a local file (set path)
   path: null                     # for name: file - .txt (one prompt per line) | .csv | .tsv | .jsonl | .json
                                  #   (column prompt / text / caption; optional category)
   categories: null               # keep only these categories, e.g. [Animals, Vehicles]
@@ -247,6 +305,13 @@ dataset:
   start: 0                       # skip the first N prompts
   shuffle: false                 # shuffle before start/limit (reproducible with seed)
   seed: 0                        # shuffle seed
+  options: {}                    # dataset-specific options (diffusiondb only):
+                                 #   subset: 2m            2m (1.5M unique prompts, 195 MB download) | large (1.8M, 825 MB)
+                                 #   max_prompt_nsfw: 0.1  keep prompts whose NSFW score (Detoxify, 0-1) is below this;
+                                 #                         null = no filter
+                                 #   max_image_nsfw: null  keep prompts whose images all scored below this (LAION NSFW
+                                 #                         detector, 0-1; 2.0 = blurred by the SD safety checker, so
+                                 #                         2.0 drops those prompts); null = no filter
 
 
 # -----------------------------------------------------------------------------
@@ -268,6 +333,9 @@ tuning:
                                  #   optimizer.params.sigma0:  {type: float, low: 0.02, high: 1.0, log: true}
                                  #   optimizer.params.popsize: {type: int, low: 4, high: 32, step: 4}
                                  #   search_space.projection_dim: {type: categorical, choices: [null, 256, 1024]}
-  dataset: {}                    # tuning prompts; same keys as the top-level `dataset` section
+  dataset: {}                    # tuning prompts; same keys as the top-level `dataset` section. They must not
+                                 #   overlap the evaluation `dataset` (error otherwise), e.g. tuning
+                                 #   {shuffle: true, seed: 0, limit: 6} and evaluation {shuffle: true, seed: 0, start: 6}. Example:
+                                 #   {name: diffusiondb, shuffle: true, seed: 0, limit: 6}
   prompts: null                  # explicit list of tuning prompts (overrides tuning.dataset)
   budget: null                   # per-prompt budget during tuning (same keys as `budget`); null = top-level budget

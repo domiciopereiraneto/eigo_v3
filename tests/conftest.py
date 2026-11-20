@@ -83,3 +83,20 @@ def toy_cfg(tmp_path):
         return config_from_dict(toy_config_dict(tmp_path, **kw))
 
     return make
+
+
+if "toy_drift" not in OBJECTIVES:
+    from eigo.objectives.base import ReferenceObjective
+
+    @OBJECTIVES.register("toy_drift")
+    class ToyDrift(ReferenceObjective):
+        """Similarity to the baseline image of the same seed: -mean squared pixel difference."""
+
+        type = "toy_drift"
+        default_range = (-1.0, 0.0)
+
+        def features(self, images):
+            return images.flatten(1)
+
+        def compare(self, feats, ref):
+            return -((feats - ref.to(feats.device)) ** 2).mean(1)

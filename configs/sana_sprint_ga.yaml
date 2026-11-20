@@ -17,7 +17,7 @@ backend:
 search_space: {tokens: active}   # all | active (non-padding only) | [explicit, indices]
 
 optimizer:
-  name: ga                       # cmaes | sep_cmaes | snes | ga | cosyne | random | zero_order | adamw
+  name: ga                       # cmaes | sep_cmaes | snes | ga | cosyne | cosyne_elitist | random | zero_order | noise_best_of_n | adamw
   params: {popsize: 16, elite: 2, crossover: uniform, mutation_rate: 0.1, mutation_std: 0.1, init_std: 0.1}
   # elite: best kept unchanged (not re-evaluated -> 14 evaluations/generation after the first)
   # crossover: uniform | one_point | arithmetic | blend

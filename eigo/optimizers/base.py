@@ -13,7 +13,7 @@ Gradient-based optimisers subclass ``GradientOptimizer`` instead.
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -22,8 +22,12 @@ class Optimizer:
     gradient_based = False
     #: parameter names accepted from config (validated to catch typos)
     param_names: tuple = ()
+    #: True if the optimiser enforces ``search_space.bound`` itself (its ``ask`` returns
+    #: feasible points), so the search space does not clip genotypes when decoding.
+    handles_bounds = False
 
-    def __init__(self, dim: int, x0: Optional[np.ndarray] = None, seed: int = 0, **params: Any):
+    def __init__(self, dim: int, x0: Optional[np.ndarray] = None, seed: int = 0,
+                 bound: Optional[float] = None, **params: Any):
         unknown = set(params) - set(self.param_names)
         if unknown:
             raise KeyError(f"{type(self).__name__}: unknown parameter(s) {sorted(unknown)}; "
@@ -31,6 +35,9 @@ class Optimizer:
         self.dim = int(dim)
         self.x0 = np.zeros(self.dim) if x0 is None else np.asarray(x0, dtype=np.float64).copy()
         self.seed = int(seed)
+        self.bound = None if bound is None else float(bound)
+        if self.bound is not None and self.bound <= 0:
+            raise ValueError("search_space.bound must be > 0")
         self.rng = np.random.default_rng(seed)
         self.generation = 0
         self.best_x: Optional[np.ndarray] = None
@@ -58,6 +65,16 @@ class Optimizer:
     def stop(self) -> bool:
         return False
 
+    def generation_sizes(self) -> Tuple[int, int]:
+        """(evaluations in the first generation, in each later generation)."""
+        n = int(getattr(self, "popsize", 1))
+        return n, n
+
+    def candidate_seeds(self, n_seeds: int) -> Optional[np.ndarray]:
+        """Per-candidate initial-noise seeds (n, n_seeds) for the last ``ask``, or None
+        to render every candidate with ``evaluation.seeds``. Called right after ``ask``."""
+        return None
+
     def info(self) -> Dict[str, float]:
         """Scalars logged per generation (step size etc.)."""
         return {}
@@ -74,6 +91,9 @@ class GradientOptimizer(Optimizer):
     """Optimisers that need d fitness / d genotype (backprop through the sampler)."""
 
     gradient_based = True
+
+    def generation_sizes(self) -> Tuple[int, int]:
+        return 1, 1
 
 
 def rank_utilities(n: int) -> np.ndarray:

@@ -1,0 +1,44 @@
+# Sana-Sprint 0.6B (2 steps, 1024 px)  x  CoSyNE (Gomez, Schmidhuber & Miikkulainen 2008)
+# One of the configs/pairs/<model>_<optimizer>.yaml grid: every file shares the objectives,
+# seeds, held-out seeds, prompts and (NFE-matched) budget, so runs are comparable with
+#   eigo compare runs/sana_sprint_sep_cmaes runs/sana_sprint_snes ... --labels ...  (add --match nfe with adamw)
+# Every parameter with its allowed values: configs/reference.yaml
+experiment:
+  name: sana_sprint_cosyne
+  output_dir: runs
+  save_images: generation_best   # best | generation_best | all
+  checkpoint_every: 1
+
+backend:
+  name: sana_sprint
+  model_id: Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers
+  device: cuda:0
+  num_inference_steps: 2         # NFE per image = 2 (embedded guidance, no CFG pass)
+  guidance_scale: 4.5
+  batch_size: 8
+  extra: {max_timesteps: 1.5708, intermediate_timesteps: 1.3, complex_human_instruction: true}
+
+search_space:
+  tokens: active                 # non-padding Gemma tokens only: d ~ 10-30 tokens x 2304 (prompt-dependent)
+  scale_mode: std
+
+optimizer:
+  name: cosyne
+  seed: 42
+  params: {popsize: 16, elite_ratio: 0.25, mutation: cauchy, mutation_rate: 0.3, mutation_scale: 0.1,
+           init_std: 0.1, permute_prob: fitness}
+  # top 25% are parents; their offspring replace the worst 25%; the rest (elites included) is
+  # permuted per coordinate; the whole population is re-evaluated each generation.
+
+objectives:                      # normalization: zscore (default), calibrated on the baseline images
+  items:
+    - {type: imagereward, weight: 1.0}
+    - {type: dino_similarity, eval_only: true}   # held-out drift from the original image (1 = none)
+
+evaluation:
+  seeds: [42]                    # initial noise used during the search
+  test_seeds: [43, 44]           # held-out noise: best and baseline are re-scored on these
+
+dataset: {name: parti, limit: 20}   # eigo batch only
+
+budget: {max_evaluations: 256}   # 16 generations x 16

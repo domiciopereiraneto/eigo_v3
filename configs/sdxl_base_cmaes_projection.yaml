@@ -18,11 +18,11 @@ search_space:
   projection_seed: 0             # seed of the random subspace
 
 optimizer:
-  name: cmaes                    # cmaes | sep_cmaes | snes | ga | cosyne | random | zero_order | adamw
+  name: cmaes                    # cmaes | sep_cmaes | snes | ga | cosyne | cosyne_elitist | random | zero_order | noise_best_of_n | adamw
   params: {sigma0: 0.15, popsize: 12}   # cmaes also: max_dim (4096), cma_options ({} raw pycma options)
 
 objectives:
-  items:                         # normalization defaults to range
+  items:                         # normalization defaults to zscore (calibrated on the baseline images)
     - {type: hpsv2, weight: 1.0}                         # variant: v2.1 (default) | v2.0
     - {type: aesthetic, variant: laion_v2, weight: 0.5}  # variant: laion_v2 | laion_v1 | sac
 

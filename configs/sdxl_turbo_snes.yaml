@@ -13,11 +13,11 @@ search_space:
   tokens: all                          # all | active (non-padding only) | [explicit, indices]
 
 optimizer:
-  name: snes                           # cmaes | sep_cmaes | snes | ga | cosyne | random | zero_order | adamw
+  name: snes                           # cmaes | sep_cmaes | snes | ga | cosyne | cosyne_elitist | random | zero_order | noise_best_of_n | adamw
   params: {sigma0: 0.1, popsize: 16}   # snes also: lr_mean (1.0), lr_sigma (auto), antithetic (false)
 
 objectives:
-  normalization: range                 # range | zscore | none
+  normalization: range                 # zscore (default, calibrated on baseline images) | range | none
   items:                               # weight = importance in the fitness; variant/params per type
     #- {type: aesthetic, variant: laion_v2, weight: 1.0}   # variant: laion_v2 | laion_v1 | sac
     - {type: clipscore, weight: 0.0}                      # prompt-image alignment

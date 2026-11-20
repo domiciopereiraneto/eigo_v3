@@ -76,6 +76,9 @@ class PromptEmbeddingSpace:
             q, _ = torch.linalg.qr(torch.randn(self.full_dim, d, generator=g))
             self.projection = (q * math.sqrt(self.full_dim / d)).to(self.device)
         self.dim = int(cfg.projection_dim) if cfg.projection_dim else self.full_dim
+        # Clip genotypes to search_space.bound when decoding. The runner turns this off
+        # for optimisers that enforce the bound themselves (CMA-ES, sep-CMA-ES).
+        self.clip_bound = True
 
     def _token_index(self, name: str, n_tokens: int) -> torch.Tensor:
         tok = self.cfg.tokens
@@ -106,7 +109,7 @@ class PromptEmbeddingSpace:
         x = x.to(self.device, torch.float32)
         if x.dim() == 1:
             x = x[None]
-        if self.cfg.bound is not None:
+        if self.cfg.bound is not None and self.clip_bound:
             x = x.clamp(-self.cfg.bound, self.cfg.bound)
         delta = x @ self.projection.T if self.projection is not None else x
         n = delta.shape[0]

@@ -9,10 +9,11 @@ conditioning.
 |---|---|
 | Backends | SD 1.x / 2.x (`sd`), SDXL / SDXL-Turbo (`sdxl`), Sana-Sprint (`sana_sprint`) |
 | Search space | prompt embeddings: direct, token subset, or random subspace |
-| Optimisers | CMA-ES (`cmaes`), sep-CMA-ES (`sep_cmaes`), SNES (`snes`), CoSyNE (`cosyne`), GA (`ga`), zero-order search (`zero_order`), random sampling (`random`), AdamW (`adamw`) |
-| Objectives | aesthetic (`sac`, `laion_v1`, `laion_v2`), `clipscore`, `imagereward`, `hpsv2`, `pickscore` |
-| Combination | normalised weighted sum |
-| Tooling | single prompt, Parti Prompts / DrawBench / file batches, Optuna tuning, checkpoint/resume, multi-GPU sharding |
+| Optimisers | CMA-ES (`cmaes`), sep-CMA-ES (`sep_cmaes`), SNES (`snes`), CoSyNE (`cosyne`, `cosyne_elitist`), GA (`ga`), zero-order search (`zero_order`), random sampling (`random`), AdamW (`adamw`); compute-matched baseline `noise_best_of_n` |
+| Objectives | aesthetic (`sac`, `laion_v1`, `laion_v2`), `clipscore`, `imagereward`, `hpsv2`, `pickscore`; drift `dino_similarity`; any of them can be held out (`eval_only`) |
+| Combination | weighted sum of z-scores calibrated on the baseline images (or ranges) |
+| Evaluation | held-out seeds, repeated runs, compute-matched comparisons with Wilcoxon / Friedman+Holm, A12, bootstrap CIs |
+| Tooling | single prompt, Parti Prompts / DrawBench / DiffusionDB / file batches, Optuna tuning, checkpoint/resume, multi-GPU sharding |
 | Reports | avg / min / max / std per objective, evolution charts, execution-time breakdown, comparisons |
 
 ## Install
@@ -23,7 +24,7 @@ pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorc
 pip install -e ".[dev]"
 # ImageReward ships BLIP code with stale pins: install without dependencies.
 pip install --no-deps image-reward fairscale clip-anytorch && pip install "setuptools<81"
-pytest -q            # CPU tests with a toy backend (~40 s)
+pytest -q            # CPU tests with a toy backend (~2 min)
 ```
 
 eigo works around ImageReward's import of helpers that newer `transformers` moved
@@ -38,6 +39,7 @@ eigo run -c configs/sdxl_turbo_snes.yaml -p "a red fox sitting in fresh snow"
 # a dataset (re-run the same command to resume; finished prompts are skipped)
 eigo batch -c configs/sd15_sepcma.yaml --dataset parti --limit 50
 eigo batch -c configs/sd15_sepcma.yaml --dataset drawbench --categories Colors Counting
+eigo batch -c configs/sd15_sepcma.yaml --dataset diffusiondb --set dataset.shuffle=true --set dataset.limit=50
 eigo batch -c configs/sd15_sepcma.yaml --dataset my_prompts.txt
 
 # several GPUs: one shard per process, then aggregate
@@ -47,8 +49,9 @@ eigo report runs/<experiment_name>
 # Optuna study (resumable)
 eigo tune -c configs/tune_snes_turbo.yaml
 
-# compare experiments (paired over shared prompts)
+# compare experiments (paired over shared prompts, at a common budget, with statistics)
 eigo compare runs/exp_snes runs/exp_cma runs/exp_random --labels SNES CMA-ES random -o runs/cmp
+eigo compare runs/exp_snes runs/exp_adamw --match nfe -o runs/cmp_nfe   # budget in denoiser passes
 
 # any config value can be overridden
 eigo run -c cfg.yaml -p "..." --set optimizer.params.sigma0=0.3 --set evaluation.seeds=[0,1,2]
@@ -70,10 +73,16 @@ summary = run_prompt(cfg, "a lighthouse at dusk", "runs/demo", ctx=ctx)
    77×2048 + `pooled_prompt_embeds` 1280; Sana-Sprint: Gemma-2 `prompt_embeds` 300×2304 + mask).
 2. The search space maps a genotype `x ∈ R^d` to `E(x) = E0 + s · scatter(B x)`; `x = 0` reproduces the
    original image exactly.
-3. The baseline (`x = 0`) is evaluated; then the optimiser runs ask/tell generations until the
+3. With `zscore` normalisation (the default), the scorers are calibrated first: the baseline images
+   of the whole prompt set are rendered and each objective's mean / std (ddof=1) is stored in
+   `calibration.json` (reused on resume, larger limits and by other shards).
+4. The baseline (`x = 0`) is evaluated; then the optimiser runs ask/tell generations until the
    budget is reached. Each candidate is rendered from the same per-seed noise and scored; with
    several `evaluation.seeds` the fitness is the mean over seeds.
-4. The best candidate's image, genotype and decoded embeddings are saved, then reports are built.
+5. The best candidate's image, genotype and decoded embeddings are saved. With
+   `evaluation.test_seeds`, baseline and best are re-rendered on those held-out seeds and scored
+   (`test` in `summary.json`). Then reports are built. `experiment.n_runs` repeats steps 4-5 with
+   optimiser seeds `seed + r`.
 
 ### Search space (`search_space`)
 
@@ -83,7 +92,7 @@ summary = run_prompt(cfg, "a lighthouse at dusk", "runs/demo", ctx=ctx)
 | `tokens` | `all`, `active` (non-padding tokens; for Sana the attention mask), or an index list |
 | `projection_dim` | search a random orthonormal `d`-dim subspace, scaled by `sqrt(D/d)` so a genotype unit keeps the same per-coordinate magnitude |
 | `scale_mode`, `step_scale` | `std`: one genotype unit = `step_scale` × std of the base component (comparable step sizes across backends/components); `absolute`: raw units |
-| `bound` | optional box constraint (clip on decode) |
+| `bound` | optional box constraint `[-b, b]`: passed to pycma for `cmaes`, repair + penalty in `sep_cmaes`, clipped on decode for the other optimisers |
 
 Dimensions: SD1.5 full = 59,136; SDXL = 159,104 (+pooled); Sana `active` ≈ 10 × 2304.
 Full CMA-ES needs `d ≤ max_dim` (default 4096), so use `projection_dim` or `sep_cmaes` for raw embeddings.
@@ -113,18 +122,28 @@ resumed run is identical to an uninterrupted one.
 
 | name | parameters (defaults) | notes |
 |---|---|---|
-| `cmaes` | `sigma0=0.2, popsize=4+3ln d, max_dim=4096, cma_options={}` | pycma, full covariance |
-| `sep_cmaes` | `sigma0=0.2, popsize` | diagonal CMA (Ros & Hansen 2008), O(d) |
+| `cmaes` | `sigma0=0.2, popsize=4+3ln d, max_dim=4096, cma_options={}` | pycma, full covariance; bounds via pycma |
+| `sep_cmaes` | `sigma0=0.2, popsize, bound_penalty=1.0` | diagonal CMA (Ros & Hansen 2008), O(d); bounds by repair + penalty |
 | `snes` | `sigma0=0.2, popsize, lr_mean=1.0, lr_sigma=(3+ln d)/(5√d), antithetic=false` | Schaul et al. 2011 |
-| `cosyne` | `popsize=32, elite_ratio=0.25, tournament_size=2, crossover=one_point, mutation_rate=0.3, mutation_std=0.1, init_std=0.2, permute_prob=1.0, include_x0=false` | Gomez et al. 2008; offspring of the elite + per-coordinate permutation |
+| `cosyne` | `popsize=32, elite_ratio=0.25, mutation=cauchy\|gaussian, mutation_rate=0.3, mutation_scale=0.1, init_std=0.2, permute_prob=fitness\|[0,1], include_x0=false` | Gomez et al. 2008: top 25% are parents, their 1-point-crossover + Cauchy-mutation offspring replace the worst rows, then every column is permuted among the non-offspring rows (elites included) with p = 1 − (f−f_min)/(f_max−f_min) or `permute_prob`; whole population re-evaluated each generation |
+| `cosyne_elitist` | `popsize=32, elite_ratio=0.25, tournament_size=2, crossover=one_point, mutation_rate=0.3, mutation_std=0.1, init_std=0.2, permute_prob=1.0, include_x0=false` | the pre-2.1 variant: elite kept and never permuted or re-evaluated |
 | `ga` | `popsize=32, elite=2, tournament_size=3, crossover=uniform\|one_point\|arithmetic\|blend, crossover_prob=0.9, blend_alpha=0.5, mutation_rate=0.1, mutation_std=0.1, init_std=0.2, include_x0=false` | generational, elitist |
-| `zero_order` | `step_size=0.1, popsize=8, neighborhood=gaussian\|sphere, accept=improve\|always, step_decay=1.0, min_step=1e-4` | pivot/neighbourhood search (Ma et al. 2025); first generation also evaluates the pivot |
+| `zero_order` | `step_size=0.1, popsize=8, neighborhood=sphere\|gaussian, accept=always\|improve, step_decay=1.0, min_step=1e-4` | pivot/neighbourhood search (Ma et al. 2025), defaults as in the paper; radius λ = `step_size`·√d; first generation also evaluates the pivot |
 | `random` | `sigma=0.2, popsize=16, distribution=normal\|uniform` | i.i.d. samples around `x0` |
+| `noise_best_of_n` | `popsize=16` | compute-matched baseline: prompt unchanged, each candidate rendered from fresh noise, best kept |
 | `adamw` | `lr=0.05, betas=(0.9,0.999), weight_decay=0.0, eps=1e-8, grad_clip=None, init_std=0.0` | backprop through sampler + scorers; weight decay pulls towards the original prompt |
 
-Elitist methods (GA, CoSyNE) never re-evaluate elites. A generation only starts if all its candidates
-fit in `budget.max_evaluations` (the baseline is not counted); `max_generations` and `time_limit_s`
-are also available.
+Elitist methods (GA, `cosyne_elitist`) never re-evaluate elites. A generation only starts if all its
+candidates fit in `budget.max_evaluations` (the baseline is not counted); a warning reports the
+evaluations actually used when the budget is not a whole number of generations. `max_generations` and
+`time_limit_s` are also available.
+
+**High dimensions.** At d ≈ 10⁴–10⁵ (raw embeddings) and short budgets, the adaptation of σ and C
+in CMA-ES / sep-CMA-ES / SNES is negligible: for sep-CMA-ES at d = 59,136 with popsize 16,
+c_σ ≈ 1.2·10⁻⁴ and c₁, c_μ ≈ 10⁻⁵, so over 15 generations σ changes by at most ×1.002 and C stays
+at 1.000; SNES's σ stays within ±6%. The methods then behave like fixed-step evolution strategies
+and **`sigma0` dominates the results**. Tune it (or reduce d with `projection_dim`) rather than
+relying on adaptation.
 
 ### Objectives (`objectives.items`)
 
@@ -135,15 +154,20 @@ are also available.
 | `imagereward` | ImageReward-v1.0 (BLIP), differentiable `score_gard` | standardised | [-2.5, 2.5] |
 | `hpsv2` | `v2.1` (default) or `v2.0`, OpenCLIP ViT-H-14 | cosine | [0, 0.5] |
 | `pickscore` | `yuvalkirstain/PickScore_v1` | `logit_scale·cos` | [0, 30] |
+| `dino_similarity` (alias `drift`) | DINOv2 (`facebook/dinov2-small`; `params.feature`: cls / mean) | cosine to the baseline image of the same seed (1 = no drift) | [0, 1] |
 
 All scorers preprocess in torch (antialiased bicubic resize + centre crop + normalise), so they are
 differentiable. Scores match the reference PIL pipelines within ~0.06 on the aesthetic scale.
 
-**Combination:** `fitness = Σ wᵢ · nᵢ(sᵢ) / Σ |wᵢ|` with `normalization: range` (`(s−lo)/(hi−lo)`,
-per-item `range: [lo, hi]` overrides the defaults above), `zscore` (needs per-item `mean`, `std`), or
-`none`. Negative weights minimise. Raw scores are always logged. The default ranges are nominal
-spans meant to put the scores on a comparable scale; for a study, calibrate them (or use `zscore`
-with statistics from the baseline images of your prompt set).
+**Combination:** `fitness = Σ wᵢ · nᵢ(sᵢ) / Σ |wᵢ|` over the optimised objectives, with
+`normalization: zscore` (default; `(s−mean)/std`, calibrated on the baseline images of the prompt set
+unless the item gives `mean` and `std`; `objectives.calibration_seeds` picks the seeds),
+`range` (`(s−lo)/(hi−lo)`, per-item `range: [lo, hi]` overrides the defaults above), or `none`.
+Negative weights minimise. Raw scores are always logged.
+
+**Held-out scorers:** an item with `eval_only: true` (or `weight: 0`) is scored, logged and reported
+(marked "held-out") but is not part of the fitness and is never differentiated. Typical use: monitor
+alignment or drift without optimising it, e.g. `- {type: dino_similarity, eval_only: true}`.
 
 Each objective can live on its own GPU (`device` per item, or `objectives.device`).
 
@@ -153,21 +177,35 @@ Each objective can live on its own GPU (`device` per item, or `objectives.device
 runs/<name>/prompts/0007_a_red_fox.../   (one directory per prompt; `eigo run` uses runs/<name>/single/<slug>)
   baseline.png  best.png  comparison.png  images/gen_0012.png ...
   history.csv          per generation: fitness best/mean/std/min/max, best-so-far, per-objective scores, timings, optimiser stats
-  evaluations.csv      per candidate: fitness and raw scores
+  evaluations.csv      per candidate: fitness and raw scores (noise_best_of_n: also noise_seeds)
   best_genotype.npy  final_center.npy  best_embeddings.pt (decoded best embeddings + fixed tensors)
+  test_baseline.png  test_best.png        (with evaluation.test_seeds)
   summary.json  report.md  plots/{evolution,objectives,time}.png  checkpoint.pt
+runs/<name>/prompts/0007_a_red_fox...__run01/   (experiment.n_runs > 1: one directory per extra run)
 runs/<name>/
-  per_prompt.csv  metrics.csv  time.csv  aggregate.json  report.md
+  calibration.json  per_prompt.csv  per_run.csv  metrics.csv  time.csv  aggregate.json  report.md
   plots/{evolution,objectives,baseline_vs_best,time}.png
 ```
 
-`metrics.csv` has, for the combined fitness and every objective, the average / min / max / std over
-prompts of the baseline score, the best score, and the improvement, plus the percentage of prompts
-that improved. `time.csv` has the total per prompt, per evaluation, and the generation / scoring /
-optimiser split, each with avg / min / max / std.
+`summary.json` also holds `test` (baseline / best / improvement on the held-out seeds), `eval_only`,
+the normalisation statistics, and `cost`: denoiser evaluations per image (steps × 2 with CFG),
+NFE-equivalents per evaluation (× seeds; × 3 for a gradient step's forward + backward, × 4 with
+gradient checkpointing) and in total, and wall-clock per evaluation.
 
-`eigo compare` writes `comparison.csv`, `report.md` and charts with one line per experiment,
-using only the prompts finished in every experiment, so the comparison is paired.
+`metrics.csv` has, for the combined fitness and every objective (with its role: optimised or
+held-out), the average / min / max / std (ddof=1) over prompts of the baseline score, the best score,
+and the improvement, plus the percentage of prompts that improved, and the same for the held-out
+seeds (`test_*`). With several runs per prompt the runs are averaged per prompt first
+(`per_run.csv` keeps them). `time.csv` has the total per prompt, per evaluation, the generation /
+scoring / optimiser split and the NFE-equivalents, each with avg / min / max / std.
+
+`eigo compare` uses only the prompts finished in every experiment (paired) and evaluates the search
+metrics at a **common budget**: the smallest evaluation count reached by every run (`--match nfe`:
+the smallest NFE-equivalent budget, so AdamW's forward + backward passes are charged). It writes
+`comparison.csv` (means, bootstrap 95% CIs, held-out-seed improvements, cost), `statistics.csv`
+(per pair of methods and metric: mean difference with bootstrap CI, two-sided paired Wilcoxon
+signed-rank p-value, Holm-corrected p-value, Vargha–Delaney A12), `friedman.csv` (more than two
+methods), `report.md` and charts.
 
 ## Checkpoint / resume
 
@@ -176,6 +214,10 @@ using only the prompts finished in every experiment, so the comparison is paired
   dataset and tuning) must match, so you can **extend the budget** of a finished run and it continues
   exactly as if it had never stopped.
 * Batch: finished prompts (same fingerprint and budget) are skipped; interrupted ones resume.
+  Calibrated z-score statistics are part of the fingerprint and stored in `calibration.json`, which
+  is reused, so resumed and extended batches keep the same fitness scale. Fields added in 2.1 are
+  left out of the fingerprint while they have their default values, so older runs still resume
+  (a config that relied on the old default `normalization: range` must now set it explicitly).
 * Tuning: the Optuna study is stored in `study.db`. Crashed trials are detected by heartbeat and
   re-queued with the same parameters, and trial directories are keyed by a parameter hash, so the
   re-queued trial resumes its per-prompt checkpoints. `n_trials` is a total target.
@@ -186,6 +228,9 @@ using only the prompts finished in every experiment, so the comparison is paired
 It can tune any config value, not only optimiser parameters. `metric`: `improvement` (best − baseline,
 default), `best_fitness`, or `auc` (mean best-so-far over the budget, which rewards fast progress).
 Samplers: `tpe`, `random`, `cmaes`, `grid`. A median pruner runs at prompt granularity.
+Tuning prompts must not overlap the evaluation `dataset` (an error is raised otherwise; e.g. use the
+same shuffle/seed with `tuning.dataset.limit: k` and `dataset.start: k`). z-score statistics are
+calibrated on the tuning prompts.
 Outputs: `trials.csv`, `best.json` (with fANOVA importances), `best_config.yaml` (ready for `eigo batch`),
 `tuning_history.png`, `param_importances.png`.
 
@@ -206,7 +251,10 @@ class MyES(Optimizer):
 ```
 
 Backends subclass `eigo.backends.base.DiffusionBackend` (`load`, `encode_prompt`, `_generate_batch`,
-`latent_shape`); objectives subclass `eigo.objectives.base.Objective` (`_score(images, prompt) -> (B,)`).
+`latent_shape`); objectives subclass `eigo.objectives.base.Objective` (`_score(images, prompt) -> (B,)`),
+or `ReferenceObjective` (`features`, `compare`) to score against the baseline image of the same seed.
+Optimisers that enforce `search_space.bound` themselves set `handles_bounds = True`; optimisers that
+choose the initial noise per candidate implement `candidate_seeds(n_seeds)`.
 
 ## Layout
 
@@ -215,10 +263,11 @@ eigo/
   config.py              typed YAML config, strict keys, dotted overrides, fingerprint
   backends/              base (seeded noise, checkpointing), stable_diffusion (SD, SDXL), sana_sprint
   search/                prompt_embedding (token selection, projection, scaling)
-  objectives/            aesthetic, alignment (CLIPScore, PickScore, HPSv2, ImageReward), combined
-  optimizers/            cmaes (CMA-ES, sep-CMA-ES), snes, genetic (GA, CoSyNE), search (random, zero-order), adamw
-  experiment/            evaluator, runner (checkpointing), datasets, batch, tuning
-  reporting/             report (metrics/markdown), plots
+  objectives/            aesthetic, alignment (CLIPScore, PickScore, HPSv2, ImageReward), drift (DINOv2), combined
+  optimizers/            cmaes (CMA-ES, sep-CMA-ES), snes, genetic (GA, CoSyNE, elitist CoSyNE), search (random,
+                         zero-order), noise (best-of-N noise baseline), adamw
+  experiment/            evaluator, runner (checkpointing, test seeds, cost), calibration, datasets, batch, tuning
+  reporting/             report (metrics/markdown, compare), stats (Wilcoxon, Friedman, Holm, A12, bootstrap), plots
 configs/                 examples for every backend + a tuning study
 tests/                   CPU tests with a toy backend
 ```
