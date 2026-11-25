@@ -56,7 +56,8 @@ isso a campanha nunca acaba em menos do que isso.
 
 ## 3. O que já foi verificado
 
-- Testes em CPU: 140 passam (`python -m pytest -q`).
+- Testes em CPU: 140 passam
+  (`CUDA_VISIBLE_DEVICES="" PYTHONPATH=$PWD ~/miniconda3/envs/eigo_v2/bin/python -m pytest -q`).
 - Testes de fumo em GPU no crai04: os oito braços no SDXL-Turbo e no SANA-Sprint, sem falhas.
 - A correcção do gradiente não finito foi testada no caso real: os dois lotes do AdamW que tinham
   falhado na v2 (CLIPScore no prompt 132, ImageReward no prompt 187) foram retomados numa cópia; o

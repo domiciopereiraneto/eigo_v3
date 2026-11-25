@@ -43,8 +43,8 @@ lançado com `scripts/start_worker.sh`.
   ambiente tem o `eigo_v2` instalado em modo editável; sem o `PYTHONPATH` corres o código errado.
 - Workers sempre em `tmux`, com o caminho completo do Python (o `conda activate` não passa para
   dentro do tmux). Os comandos exactos estão no guia.
-- Testes em CPU, antes de qualquer alteração e depois dela: `python -m pytest -q` (têm de passar
-  os 140).
+- Testes em CPU, antes de qualquer alteração e depois dela (têm de passar os 140; não tocam nas
+  GPUs): `CUDA_VISIBLE_DEVICES="" PYTHONPATH=$PWD ~/miniconda3/envs/eigo_v2/bin/python -m pytest -q`
 - Estado da campanha: `python scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml status`.
   O detalhe de cada unidade está em `runs/drawbench_campaign/logs/<unidade>.log`.
 
