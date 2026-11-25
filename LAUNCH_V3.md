@@ -31,12 +31,15 @@ Prepared 2026-11-25. Nothing is running: this file says what is in place and how
 
 ```bash
 cd ~/eigo_v3
-conda activate eigo_v2
-export PYTHONPATH=$PWD          # the env has eigo_v2 installed in editable mode
-python scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml --retry-failed --dry-run
-tmux new -d -s campaign_v3 "python scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml --retry-failed 2>&1 | tee -a campaign_crai04.log"
-python scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml status
+PY=~/miniconda3/envs/eigo_v2/bin/python   # full path: a tmux session does not inherit `conda activate`
+export PYTHONPATH=$PWD                    # the env has eigo_v2 installed in editable mode
+$PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml --retry-failed --dry-run
+tmux new -d -s campaign_v3 "cd ~/eigo_v3 && PYTHONPATH=$PWD $PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml --retry-failed 2>&1 | tee -a campaign_crai04.log"
+$PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml status
 ```
+
+The dry run must list, for crai04, 5 units on GPU 0, 4 on GPU 1 and 5 on GPU 2. Stop the worker
+with `tmux send-keys -t campaign_v3 C-c` (running units are terminated and resume later).
 
 `--retry-failed` is what resumes the two failed AdamW batches.
 
@@ -47,7 +50,7 @@ must end by itself and the batch must go on:
 
 ```bash
 grep -h "stopping this prompt" runs/drawbench_campaign/logs/sd15__adamw__clipscore.log runs/drawbench_campaign/logs/sd15__adamw__imagereward.log
-python - <<PY
+$PY - <<PY
 import json, glob
 for u in ("clipscore", "imagereward"):
     r = [json.load(open(f))["stop_reason"] for f in glob.glob(f"runs/drawbench_campaign/drawbench/sd15__adamw__{u}/prompts/*/summary.json")]
