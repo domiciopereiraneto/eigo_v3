@@ -359,7 +359,10 @@ class Worker:
         print(f"[campaign {time.strftime('%H:%M:%S')}] [{slot}] {msg}", flush=True)
 
     def _run(self, slot: str, gpu: str, cmd: List[str], p: Paths) -> int:
-        env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu, "PYTHONUNBUFFERED": "1"}
+        # PCI_BUS_ID: CUDA numbers the GPUs as nvidia-smi does, so `gpu` is the GPU that check_gpus
+        # verified. CUDA's default (FASTEST_FIRST) reorders mixed-model hosts (crai03: A4000 + A6000).
+        env = {**os.environ, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": gpu,
+               "PYTHONUNBUFFERED": "1"}
         p.log.parent.mkdir(parents=True, exist_ok=True)
         with open(p.log, "a") as f:
             f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} {self.host} GPU {gpu}: {' '.join(cmd)}\n")
