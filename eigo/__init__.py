@@ -2,5 +2,5 @@
 
 from .config import Config, load_config
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 __all__ = ["Config", "load_config", "__version__"]
