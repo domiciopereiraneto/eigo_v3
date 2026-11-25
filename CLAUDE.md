@@ -29,6 +29,14 @@ de difusão. A campanha dura semanas e usa várias máquinas, por isso um erro c
 - Não lances nem pares workers sem o utilizador o pedir. Antes de lançar, mostra o plano (dias por
   GPU) e a saída do `--dry-run`.
 
+## Várias máquinas
+
+A campanha corre em várias máquinas com sistemas de ficheiros separados. Trabalha a partir da
+máquina central (crai04) e chega às outras por `ssh` e `rsync`, como no guia: uma só sessão trata de
+todas. Se o `ssh` pedir password, pára e pede ao utilizador que configure a chave (`ssh-copy-id`);
+nunca peças nem escrevas passwords. Em cada máquina há um só worker, na sessão tmux `campaign_v3`,
+lançado com `scripts/start_worker.sh`.
+
 ## Como se corre
 
 - Python: `~/miniconda3/envs/eigo_v2/bin/python`, com `PYTHONPATH` na raiz do repositório. O

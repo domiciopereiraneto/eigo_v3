@@ -11,3 +11,7 @@ dist/
 
 # host-specific GPU assignment (scripts/campaign.py plan); the campaign specs are tracked
 configs/campaign/plan*.yaml
+
+# worker and smoke-test logs
+campaign_*.log
+smoke.log

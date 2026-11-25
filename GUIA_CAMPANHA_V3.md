@@ -67,27 +67,37 @@ tocada. Em `runs/drawbench_campaign/` só estão as configurações geradas: nen
 
 ## 4. Preparar cada máquina (uma vez)
 
-Na máquina central (crai04), para cada máquina `MAQ`:
+**Tudo se faz a partir da máquina central (crai04), por ssh.** Não é preciso abrir uma sessão em
+cada máquina. Para isso tens de entrar nas outras sem password; faz uma vez, para cada máquina
+`MAQ` (a password escreves tu, nunca o Claude):
+
+```bash
+ssh-copy-id MAQ
+```
+
+Depois, do crai04, para cada máquina:
 
 ```bash
 rsync -a --exclude runs --exclude __pycache__ ~/eigo_v3/ MAQ:eigo_v3/
+rsync -a ~/.cache/huggingface ~/.cache/ImageReward MAQ:.cache/
+ssh MAQ 'nvidia-smi --query-gpu=index,name,memory.total --format=csv'
+ssh MAQ '~/miniconda3/envs/eigo_v2/bin/python -c "import torch, optuna; print(torch.__version__, optuna.__version__)"'
 ```
 
-Em cada máquina:
+- A primeira linha copia o repositório; a segunda, os modelos (55 GB; só se a máquina não os tiver).
+- As GPUs têm de ser todas `RTX A6000`, e as versões `2.8.0+cu128` e `5.1.0`. Se a máquina não
+  tiver o ambiente `eigo_v2`, cria-o igual ao do crai04 antes de continuar.
 
-1. Ter o ambiente `eigo_v2` com as mesmas versões.
-2. Ter os modelos na cache: `~/.cache/huggingface` (55 GB) e `~/.cache/ImageReward`. O mais simples
-   é copiar essas duas pastas do crai04.
-3. Confirmar as GPUs: `nvidia-smi --query-gpu=index,name,memory.total --format=csv`.
-4. Correr o teste de fumo numa GPU livre (cerca de 30 minutos):
+Por fim, o teste de fumo numa GPU livre dessa máquina (cerca de 30 minutos):
 
 ```bash
-cd ~/eigo_v3 && PY=~/miniconda3/envs/eigo_v2/bin/python && PYTHONPATH=$PWD $PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml --smoke --only 'sdxl_turbo__*__clipscore' worker --gpus 0
+ssh MAQ 'cd eigo_v3 && tmux new -d -s smoke "PYTHONPATH=\$PWD ~/miniconda3/envs/eigo_v2/bin/python scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml --smoke --only \"sdxl_turbo__*__clipscore\" worker --gpus 0 2>&1 | tee smoke.log"'
+ssh MAQ 'tail -3 eigo_v3/smoke.log'
 ```
 
-   Tem de acabar com as 8 unidades `done` e sem nenhuma `FAILED`. Se a máquina vai correr o
-   SANA-Sprint, repete com `'sana_sprint__adamw240__clipscore'`: o AdamW sem checkpointing chega a
-   41,6 GB dos 48 GB.
+Tem de acabar com as 8 unidades `done`, sem nenhuma `FAILED`, e com `worker finished`. Se a máquina
+vai correr o SANA-Sprint, repete com `sana_sprint__adamw240__clipscore`: o AdamW sem checkpointing
+chega a 41,6 GB dos 48 GB. No fim apaga a pasta do teste: `ssh MAQ 'rm -rf eigo_v3/runs/drawbench_campaign_smoke'`.
 
 ## 5. Distribuir a carga: fazer o plano
 
@@ -119,32 +129,35 @@ scp configs/campaign/plan_v3.yaml MAQ:eigo_v3/configs/campaign/
 
 ## 6. Lançar em cada máquina
 
+O script `scripts/start_worker.sh` mostra o que cada GPU dessa máquina vai fazer e, se estiver
+tudo bem, lança o worker numa sessão tmux (`campaign_v3`), com o Python e o `PYTHONPATH` certos.
+Do crai04:
+
 ```bash
-cd ~/eigo_v3
-PY=~/miniconda3/envs/eigo_v2/bin/python
-export PYTHONPATH=$PWD
-$PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml --dry-run
-tmux new -d -s campaign_v3 "cd ~/eigo_v3 && PYTHONPATH=$PWD $PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml 2>&1 | tee -a campaign_$(hostname -s).log"
+ssh MAQ 'eigo_v3/scripts/start_worker.sh --check'
+ssh MAQ 'eigo_v3/scripts/start_worker.sh'
 ```
 
-- O primeiro comando (`--dry-run`) só mostra o que cada GPU vai fazer. Confere antes de lançar.
-- Usa o caminho completo do Python e o `PYTHONPATH`: dentro do tmux o `conda activate` não vale, e
-  o ambiente tem o `eigo_v2` instalado em modo editável.
-- Se o `hostname` não for o nome que está no plano, acrescenta `--host NOME`.
-- Para parar: `tmux send-keys -t campaign_v3 C-c`. As unidades em curso param e retomam do
-  checkpoint quando voltares a lançar o mesmo comando.
+- A primeira linha só mostra o plano dessa máquina (`--check`). Confere antes de lançar.
+- No próprio crai04 é o mesmo, sem o `ssh`: `~/eigo_v3/scripts/start_worker.sh`.
+- Se o `hostname` não for o nome que está no plano: `EIGO_WORKER_ARGS="--host NOME"` antes do
+  comando. Para retomar unidades falhadas: `EIGO_WORKER_ARGS="--retry-failed"`.
+- Para parar: `ssh MAQ 'eigo_v3/scripts/start_worker.sh --stop'`. As unidades em curso param e
+  retomam do checkpoint quando voltares a lançar.
+- O worker corre em tmux no servidor: continua com o ssh fechado e com o Claude fechado.
 
 ## 7. Acompanhar
 
 ```bash
-$PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml status
+ssh MAQ 'eigo_v3/scripts/start_worker.sh --status'
 ```
 
 Mostra, por unidade, o estado (`pending`, `tuned`, `running`, `done`, `FAILED`), os trials e os
-prompts feitos. O detalhe de cada unidade está em `runs/drawbench_campaign/logs/<unidade>.log`.
+prompts feitos, tal como essa máquina os vê. O detalhe de cada unidade está em
+`runs/drawbench_campaign/logs/<unidade>.log`, e o do worker em `campaign_<máquina>.log`.
 
-- `FAILED`: lê o fim do log dessa unidade. Corrigida a causa, relança o worker com
-  `--retry-failed`; retoma de onde ficou.
+- `FAILED`: lê o fim do log dessa unidade. Corrigida a causa, relança com
+  `EIGO_WORKER_ARGS="--retry-failed"`; retoma de onde ficou.
 - `deferred` ou `left for a later run`: um `snes_ext` cujo `snes` ainda não está afinado nessa
   máquina. Se o `snes` estiver a correr, o worker espera por ele sozinho. Se não estiver nessa
   máquina, o plano está errado.
