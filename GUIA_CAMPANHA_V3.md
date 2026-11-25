@@ -62,9 +62,8 @@ isso a campanha nunca acaba em menos do que isso.
   falhado na v2 (CLIPScore no prompt 132, ImageReward no prompt 187) foram retomados numa cópia; o
   prompt problemático terminou com `non_finite_gradient` e o lote seguiu.
 
-Pastas de teste que podem ser apagadas: `runs/drawbench_campaign_smoke/` (1,1 GB) e
-`runs/drawbench_campaign_v2copy/` (14 GB, a cópia dos resultados da v2 usada no teste). A pasta
-`eigo_v2/runs` não foi tocada.
+As pastas destes testes já foram apagadas. A pasta `eigo_v2/runs`, com os resultados da v2, não foi
+tocada. Em `runs/drawbench_campaign/` só estão as configurações geradas: nenhuma unidade correu.
 
 ## 4. Preparar cada máquina (uma vez)
 
