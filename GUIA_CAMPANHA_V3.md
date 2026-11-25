@@ -3,6 +3,9 @@
 Escrito a 2026-11-25. Quem corre a campanha é o Domício. Nada está a correr: este guia diz o que
 está pronto e o que fazer, por ordem. O que mudou no código está em `V3_CHANGES.md`.
 
+**A campanha começa do zero.** Os resultados da campanha v2 não são aproveitados (decisão de
+2026-11-25): tudo é corrido com este código, e cada corrida regista a máquina e a GPU.
+
 ## 1. As regras
 
 1. **Só GPUs iguais: NVIDIA RTX A6000 (48 GB).** Os orçamentos seguem o custo teórico, mas também
@@ -13,47 +16,55 @@ está pronto e o que fazer, por ordem. O que mudou no código está em `V3_CHANG
    o ambiente `eigo_v2` (torch 2.8.0+cu128, optuna 5.1.0).
 4. **Cada unidade corre numa só máquina.** Nunca lances a mesma unidade em dois sítios.
 5. **Não alteres `configs/campaign/drawbench_v3.yaml` a meio.** Mudar um parâmetro muda a
-   identidade das corridas, e o que já está feito deixa de ser reconhecido.
+   identidade das corridas, e o que já está feito deixa de ser reconhecido. A única excepção é
+   aumentar um orçamento (`max_evaluations`), que retoma as corridas (secção 10).
+6. **Não apagues os `checkpoint.pt` dos lotes.** São eles que permitem retomar e prolongar.
 
 ## 2. O que é a campanha
 
 Uma *unidade* é `<modelo>__<optimizador>__<métrica>`. São 3 modelos × 8 optimizadores × 3 métricas =
 72 unidades. Cada unidade faz a afinação no Optuna (30 trials × 10 prompts do DiffusionDB) e depois
-os 200 prompts do DrawBench. Duas excepções:
+os 200 prompts do DrawBench.
 
-- `snes_ext` não tem afinação: usa os parâmetros do `snes` do mesmo modelo e métrica.
-- `snes_ext` só arranca quando o `snes` e o `adamw240` do mesmo modelo e métrica acabarem, porque o
-  orçamento dele é calculado dos tempos medidos desses dois. **Por isso estas três unidades têm de
-  ficar na mesma máquina.**
+| Braço | Orçamento por prompt | Afinação |
+|---|---|---|
+| `sep_cmaes`, `snes`, `cosyne`, `ga`, `zero_order` | 240 avaliações (241 no zero-order) | própria |
+| `adamw` | SD 1.5: 80 passos com checkpointing. SDXL-Turbo e SANA-Sprint: 120 passos sem checkpointing | própria, a esse orçamento |
+| `adamw240` | 240 passos | própria, a 240 passos |
+| `snes_ext` | SD 1.5: 90 gerações (1440 avaliações). SDXL-Turbo: 45 (720). SANA-Sprint: 55 (880) | nenhuma: usa os parâmetros do `snes` |
 
-Duração de uma unidade numa A6000, medida a 2026-11-25 (afinação + 200 prompts):
+A única dependência entre unidades: **o `snes_ext` precisa do `snes` do mesmo modelo e métrica já
+afinado, na mesma máquina.** O comando `plan` trata disso.
+
+Duração de uma unidade numa A6000 (afinação + 200 prompts), pelos tempos medidos a 2026-11-25:
 
 | | 5 métodos sem gradiente (cada) | `adamw` | `adamw240` | `snes_ext` |
 |---|---|---|---|---|
-| SD 1.5 | 54 h | 85 h | cerca de 11 dias | cerca de 5,5 dias |
-| SANA-Sprint | 11 h | 16 h | 31 h | 16 h |
-| SDXL-Turbo | 6 h | 8 h | 16 h | 8 h |
+| SD 1.5 | 54 h | 85 h | cerca de 11 dias | cerca de 7 dias |
+| SANA-Sprint | 11 h | 16 h | 31 h | 18 h |
+| SDXL-Turbo | 6 h | 8 h | 16 h | 9 h |
 
-No SD 1.5, `adamw240` seguido de `snes_ext` são 16 dias por métrica: é o caminho mais longo da
-campanha. Começa por aí.
+No total são cerca de 120 dias de GPU. A unidade mais longa é o `adamw240` do SD 1.5 (11 dias), por
+isso a campanha nunca acaba em menos do que isso.
 
-## 3. O que já está feito
-
-Em `runs/drawbench_campaign/` está uma cópia do que a campanha v2 calculou no crai04 (a pasta
-`eigo_v2/runs` não foi tocada). O v3 reconhece tudo e não repete nada:
-
-| Unidade | Estado |
+| Máquinas (3 GPUs cada) | Duração da campanha |
 |---|---|
-| `sd15__adamw__hpsv2` | completa |
-| `sd15__adamw__clipscore` | falhou no prompt 132; 131 feitos; retoma do checkpoint |
-| `sd15__adamw__imagereward` | falhou no prompt 187; 186 feitos; retoma do checkpoint |
-| `sd15__ga__*` (3 métricas) | afinadas; 155, 56 e 71 prompts feitos |
+| 1 | cerca de 40 dias |
+| 2 | cerca de 20 dias |
+| 3 | cerca de 13 dias |
+| 4 | cerca de 11 dias |
 
-O que a v2 calculou no crai03 (`cosyne`, `sep_cmaes`, `zero_order` no SD 1.5) está lá: copia essa
-pasta para `eigo_v3/runs/drawbench_campaign/` no crai03 antes de lançar (passo 4).
+## 3. O que já foi verificado
 
-Os testes de fumo em GPU passaram no SDXL-Turbo e no SANA-Sprint (os oito braços). Estão em
-`runs/drawbench_campaign_smoke/` e podem ser apagados.
+- Testes em CPU: 140 passam (`python -m pytest -q`).
+- Testes de fumo em GPU no crai04: os oito braços no SDXL-Turbo e no SANA-Sprint, sem falhas.
+- A correcção do gradiente não finito foi testada no caso real: os dois lotes do AdamW que tinham
+  falhado na v2 (CLIPScore no prompt 132, ImageReward no prompt 187) foram retomados numa cópia; o
+  prompt problemático terminou com `non_finite_gradient` e o lote seguiu.
+
+Pastas de teste que podem ser apagadas: `runs/drawbench_campaign_smoke/` (1,1 GB) e
+`runs/drawbench_campaign_v2copy/` (14 GB, a cópia dos resultados da v2 usada no teste). A pasta
+`eigo_v2/runs` não foi tocada.
 
 ## 4. Preparar cada máquina (uma vez)
 
@@ -85,26 +96,21 @@ O plano diz que unidades correm em que GPU de que máquina. Faz-se uma vez, na m
 
 ```bash
 cd ~/eigo_v3 && PY=~/miniconda3/envs/eigo_v2/bin/python && export PYTHONPATH=$PWD
-$PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml plan \
-    --workers crai04:0,1,2 crai03:0,1,2 MAQ3:0,1,2 \
-    --pin 'sd15__adamw__*=crai04' --pin 'sd15__ga__*=crai04' \
-    --pin 'sd15__cosyne__*=crai03' --pin 'sd15__sep_cmaes__*=crai03' --pin 'sd15__zero_order__*=crai03' \
-    -o configs/campaign/plan_v3.yaml
+$PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml plan --workers crai04:0,1,2 crai03:0,1,2 MAQ3:0,1,2 -o configs/campaign/plan_v3.yaml
 ```
 
 - `--workers MAQ:GPUS` lista as GPUs de cada máquina. O nome tem de ser o `hostname` da máquina.
-- `--pin 'PADRÃO=MAQ'` prende a uma máquina as unidades que já lá têm resultados parciais. Os
-  cinco `--pin` acima são os necessários hoje.
-- O comando deixa de fora as unidades já completas, reparte as restantes pelo custo estimado, e
-  mantém cada `snes_ext` na máquina do `snes` e do `adamw240` de que depende.
-- No fim imprime a carga de cada GPU em dias. Com três máquinas de 3 GPUs dá cerca de 22 a 24 dias
-  no crai04 (a cadeia do SD 1.5) e 7 dias nas outras.
+- O comando reparte as unidades pelo custo medido, de forma a todas as GPUs acabarem ao mesmo
+  tempo, e mantém cada `snes_ext` na máquina do `snes` de que depende.
+- No fim imprime os dias de cada GPU. Confere que são parecidos.
+- Se o voltares a correr mais tarde, deixa de fora as unidades já completas nessa máquina. Para
+  manter numa máquina uma unidade que já lá tem resultados parciais: `--pin 'PADRÃO=MAQ'`.
 
 Podes editar o `plan_v3.yaml` à mão, respeitando duas coisas: cada unidade aparece uma só vez, e
-`snes`, `adamw240` e `snes_ext` do mesmo modelo e métrica ficam na mesma máquina.
+o `snes_ext` fica na máquina do `snes` do mesmo modelo e métrica.
 
-Já existe um `configs/campaign/plan_v3.yaml` feito à mão para duas máquinas (crai04: a cadeia do
-SD 1.5; crai03: a parte dela do SD 1.5 mais os dois modelos rápidos). Serve se forem só essas duas.
+O `configs/campaign/plan_v3.yaml` que está na pasta é o plano para duas máquinas (crai04 e crai03,
+3 GPUs cada). Com outras máquinas, gera um novo.
 
 Depois copia o plano para todas as máquinas:
 
@@ -118,31 +124,18 @@ scp configs/campaign/plan_v3.yaml MAQ:eigo_v3/configs/campaign/
 cd ~/eigo_v3
 PY=~/miniconda3/envs/eigo_v2/bin/python
 export PYTHONPATH=$PWD
-$PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml --retry-failed --dry-run
-tmux new -d -s campaign_v3 "cd ~/eigo_v3 && PYTHONPATH=$PWD $PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml --retry-failed 2>&1 | tee -a campaign_$(hostname -s).log"
+$PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml --dry-run
+tmux new -d -s campaign_v3 "cd ~/eigo_v3 && PYTHONPATH=$PWD $PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --plan configs/campaign/plan_v3.yaml 2>&1 | tee -a campaign_$(hostname -s).log"
 ```
 
 - O primeiro comando (`--dry-run`) só mostra o que cada GPU vai fazer. Confere antes de lançar.
 - Usa o caminho completo do Python e o `PYTHONPATH`: dentro do tmux o `conda activate` não vale, e
   o ambiente tem o `eigo_v2` instalado em modo editável.
-- `--retry-failed` é o que retoma os dois lotes do AdamW que falharam.
 - Se o `hostname` não for o nome que está no plano, acrescenta `--host NOME`.
 - Para parar: `tmux send-keys -t campaign_v3 C-c`. As unidades em curso param e retomam do
   checkpoint quando voltares a lançar o mesmo comando.
 
-## 7. A primeira coisa a verificar
-
-No crai04, os dois lotes do AdamW retomam no prompt que tinha o gradiente não finito. Com o v3 esse
-prompt tem de terminar sozinho e o lote seguir. Na primeira meia hora:
-
-```bash
-grep -h "stopping this prompt" runs/drawbench_campaign/logs/sd15__adamw__clipscore.log runs/drawbench_campaign/logs/sd15__adamw__imagereward.log
-```
-
-Tem de aparecer uma linha por lote. Se um lote voltar a sair com `FloatingPointError`, pára e
-avisa: é a única parte do v3 que só foi testada com um objectivo de brincar.
-
-## 8. Acompanhar
+## 7. Acompanhar
 
 ```bash
 $PY scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml status
@@ -153,10 +146,19 @@ prompts feitos. O detalhe de cada unidade está em `runs/drawbench_campaign/logs
 
 - `FAILED`: lê o fim do log dessa unidade. Corrigida a causa, relança o worker com
   `--retry-failed`; retoma de onde ficou.
-- `left for a later run`: uma `snes_ext` cujo `snes` ou `adamw240` não está nessa máquina nem a
-  correr. Confere o plano.
+- `deferred` ou `left for a later run`: um `snes_ext` cujo `snes` ainda não está afinado nessa
+  máquina. Se o `snes` estiver a correr, o worker espera por ele sozinho. Se não estiver nessa
+  máquina, o plano está errado.
+- **Gradiente não finito no AdamW.** Já não mata o lote: esse prompt termina com o melhor que
+  encontrou e o lote segue. Na v2, no SD 1.5, aconteceu uma vez nos primeiros 132 prompts do lote de
+  CLIPScore, uma vez nos primeiros 187 do de ImageReward e nenhuma nos 200 do de HPSv2. Para ver
+  quantos:
 
-## 9. Juntar os resultados
+```bash
+grep -c "stopping this prompt" runs/drawbench_campaign/logs/*adamw*.log
+```
+
+## 8. Juntar os resultados
 
 Na máquina central, para cada outra máquina (pode fazer-se com a campanha a correr):
 
@@ -171,20 +173,31 @@ Para mudar uma unidade de máquina a meio: pára o worker da origem, copia para 
 `tuning/<unidade>`, `drawbench/<unidade>`, `configs/<unidade>` e os ficheiros `state/<unidade>.*`,
 muda a unidade de sítio no plano das duas máquinas, e relança.
 
-## 10. Orçamentos teóricos e tempos reais
+## 9. Orçamentos teóricos e tempos reais
 
 - **Os orçamentos seguem a teoria.** Um passo de AdamW conta como 3 avaliações com checkpointing
   (SD 1.5) e 2 sem ele (SDXL-Turbo, SANA-Sprint): 80 e 120 passos equivalem às 240 avaliações dos
   outros métodos. Cada `summary.json` regista o custo em NFE (`cost`).
 - **Os tempos reais ficam registados** em cada corrida (`time`), com a máquina e o modelo da GPU
   (`machine`). O `report.md` de cada lote lista as máquinas e avisa se houver GPUs diferentes.
-- O `snes_ext` é o único orçamento que sai de tempos medidos: gerações inteiras que cabem no tempo
-  médio do `adamw240`. O valor e as contas ficam no cabeçalho de
-  `runs/drawbench_campaign/configs/<unidade>/batch_tuned.yaml`. Como a corrida guarda o melhor em
-  cada avaliação, o mesmo resultado lê-se também no ponto teórico (720 avaliações no SD 1.5, 480
-  nos outros).
+- **O `snes_ext` serve as duas comparações com o `adamw240`**, lidas da mesma corrida, porque cada
+  avaliação guarda o melhor até aí (`evaluations.csv`) e cada geração o tempo decorrido
+  (`history.csv`):
+  - ponto teórico: 720 avaliações no SD 1.5 (240 passos × 3) e 480 nos outros (240 × 2);
+  - ponto de tempo igual: as gerações feitas no tempo que o `adamw240` demorou no mesmo prompt.
 - No artigo, indica por unidade do AdamW quantas corridas pararam por gradiente não finito
   (`stop_reasons` no `aggregate.json`).
+
+## 10. Prolongar uma unidade (mais gerações ou mais passos)
+
+Os lotes guardam um `checkpoint.pt` por prompt, por isso prolongar não repete nada. Por exemplo,
+se o `snes_ext` do SD 1.5 não chegar ao tempo do `adamw240`:
+
+1. Na especificação, aumenta o `max_evaluations` desse braço (múltiplo de 16 no SNES).
+2. Apaga o marcador da unidade: `rm runs/drawbench_campaign/state/<unidade>.batch.done`
+3. Relança o worker nessa máquina. Cada prompt retoma do seu checkpoint e só corre o que falta.
+
+Isto vale para o orçamento do lote. Mudar qualquer outro parâmetro obriga a repetir a unidade.
 
 ## 11. Comparar os braços
 

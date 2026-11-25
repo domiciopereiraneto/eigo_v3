@@ -4,25 +4,32 @@ Written 2026-11-25. Base: `eigo_v2` at commit `577cbed` plus its uncommitted wor
 day (`scripts/campaign.py` with `optimizer_overrides`, and `configs/campaign/drawbench.yaml` with
 AdamW at 120 steps for the few-step models). Branch `v3`.
 
-**Nothing here was run on a GPU.** The test suite passes on CPU with the toy backend. Run the smoke
-test below before launching the campaign.
+How to run the campaign over several machines, step by step: `GUIA_CAMPANHA_V3.md` (in Portuguese).
 
 ## Protocol (decided 2026-11-25)
 
 All arms: seed 42, Optuna 30 trials x 10 DiffusionDB prompts, then the 200 DrawBench prompts; the
 unmodified prompt never counts as the best. Spec: `configs/campaign/drawbench_v3.yaml`
-(3 models x 8 optimizers x 3 metrics = 72 units).
+(3 models x 8 optimizers x 3 metrics = 72 units). **The campaign starts from scratch**: the v2
+results are not reused, so every run is made with this code and records its machine.
 
 | Arm | Budget per prompt | Tuning |
 |---|---|---|
 | `sep_cmaes`, `snes`, `cosyne`, `ga`, `zero_order` | 240 evaluations (241 for zero-order) | own study |
 | `adamw` (compute-matched baseline) | SD 1.5: 80 steps, checkpointing on (1 step ~ 3 forwards). SDXL-Turbo, SANA-Sprint: 120 steps, checkpointing off (1 step ~ 2 forwards) | own study, at that budget |
 | `adamw240` (new) | 240 steps (as many images as the others, 2-3x their compute); checkpointing as for `adamw` | **own study, at 240 steps** |
-| `snes_ext` (new) | whole generations that fit the mean per-prompt search time of `adamw240` on the same model and metric | **none**: the parameters tuned for `snes` |
+| `snes_ext` (new) | fixed: 90 generations (1440 evaluations) on SD 1.5, 45 (720) on SDXL-Turbo, 55 (880) on SANA-Sprint | **none**: the parameters tuned for `snes` |
 
-`snes_ext` has the seed and parameters of `snes`, so its first 15 generations are the `snes` run and
-the long run shows what SNES does with the time AdamW takes for 240 steps. Using the parameters
-tuned for 240 evaluations on a longer run is conservative for SNES; say so in the paper.
+Budgets follow the theoretical cost (forward-equivalents). Wall-clock times are reported too, so
+every unit runs on the same GPU model (RTX A6000), one unit per GPU.
+
+`snes_ext` has the seed and parameters of `snes`, so its first 15 generations are the `snes` run
+(checked: identical evaluations in the smoke tests). Its budget covers the two points at which it
+is compared with `adamw240`, both read from the same run: the theoretical one (720 evaluations on
+SD 1.5, 480 on the others) and the measured one (the generations done in the time `adamw240`
+took). Using parameters tuned for 240 evaluations on a longer run is conservative for SNES; say so
+in the paper. If a budget turns out short, it can be raised and the runs resume from their
+checkpoints (see the guide).
 
 ## Code changes
 
@@ -37,28 +44,24 @@ tuned for 240 evaluations on a longer run is conservative for SNES; say so in th
    `stop_reasons` counts in `aggregate.json`, and a line in `report.md` when runs stopped before
    their budget. The paper should give the count per AdamW unit.
 3. **Derived units in the campaign** (`scripts/campaign.py`): an optimizer entry may set
-   `tune_from: <optimizer>` (no study; reuse that unit's tuned parameters) and
-   `match_time_of: <optimizer>` (budget from measured times, see `time_matched_budget`). A derived
-   unit runs after the units it depends on; a worker waits while they are running or still in its
-   own list, and otherwise leaves it for a later run. The time-matched budget is computed once and
-   written, with the numbers it came from, to the header of
-   `runs/<campaign>/configs/<unit>/batch_tuned.yaml`.
-4. `configs/campaign/` is now tracked, except `plan*.yaml` (`.gitignore`). `drawbench.yaml` is the
-   v2 spec as it was on 2026-11-25; `drawbench_v3.yaml` adds `adamw240` and `snes_ext`.
-5. **Several machines** (`scripts/campaign.py`, `eigo/experiment/runner.py`, reports):
-   - `plan` leaves out finished units, keeps a derived unit on the host of the units it depends
-     on (separate filesystems), takes `--pin 'GLOB=HOST'` for units whose partial results already
-     are on a host, and prints days per GPU slot (`cost_unit_days`; the costs in the spec are the
-     measured ones).
+   `tune_from: <optimizer>` (no study; reuse that unit's tuned parameters) and, optionally,
+   `match_time_of: <optimizer>` (budget from measured times, see `time_matched_budget`; not used
+   by the v3 spec). A derived unit runs after the units it depends on; a worker waits while they
+   are running or still in its own list, and otherwise leaves it for a later run.
+4. **Several machines** (`scripts/campaign.py`, `eigo/experiment/runner.py`, reports):
+   - `plan` spreads the units so that all GPUs finish together: groups of units tied by
+     derivations go to one host (separate filesystems), hosts are balanced by their number of
+     GPUs, then slots within a host. It leaves out finished units, takes `--pin 'GLOB=HOST'`, and
+     prints days per GPU slot (`cost_unit_days`; the costs in the spec are the measured ones).
    - `gpu_name: RTX A6000` in the spec: a worker refuses a GPU of another model (`--any-gpu`
      overrides), because wall-clock times are reported and only compare on equal hardware.
    - Every `summary.json` records the machine (host, GPU model and memory); `per_run.csv` has
      `host` and `gpu`, `aggregate.json` has `machines`, and `report.md` warns when a batch mixes
      GPU models.
+5. `configs/campaign/` is now tracked, except `plan*.yaml` (`.gitignore`). `drawbench.yaml` is the
+   v2 spec as it was on 2026-11-25; `drawbench_v3.yaml` is the campaign to run.
 6. Tests: `tests/test_nonfinite_gradient.py`, `tests/test_campaign.py`.
 7. Version 3.0.0.
-
-How to run the campaign over several machines, step by step: `GUIA_CAMPANHA_V3.md` (in Portuguese).
 
 ## What v3 keeps, on purpose
 
@@ -69,62 +72,41 @@ How to run the campaign over several machines, step by step: `GUIA_CAMPANHA_V3.m
   In the finished v2 AdamW runs on SD 1.5 the gradient norm was never zero or NaN (median 0.08 for
   HPSv2, 5 for ImageReward, 30 for CLIPScore), with rare spikes up to 2e5; the two batch failures
   are consistent with such a spike overflowing in `float16`. So v3 handles the failure instead of
-  changing the numerics, which would invalidate the units already computed. If the count of
-  `non_finite_gradient` stops turns out to be more than a handful, the next step is loss scaling
-  (as `torch.amp.GradScaler` does) or `float32` scorers (`objectives.dtype`), for every optimiser.
+  changing the numerics. If the count of `non_finite_gradient` stops turns out to be more than a
+  handful, the next step is loss scaling (as `torch.amp.GradScaler` does) or `float32` scorers
+  (`objectives.dtype`), for every optimiser.
 - Reward-model preprocessing is done in torch (bicubic, antialias), not with the reference PIL
   pipelines, so absolute scores can differ slightly from published values. It is the same for all
   methods. If reference values are wanted in the paper, re-score the final `best.png` files.
 
-## Reusing what the v2 campaign already computed
+## What was checked (2026-11-25, crai04, RTX A6000)
 
-No default and no existing unit's configuration changed, so the fingerprints are the same and v3
-skips whatever is finished. Either point the v3 spec at the v2 results
-(`output_dir: /home/posgrad/phd2025/dneto/eigo_v2/runs/drawbench_campaign`) or copy that directory
-to `runs/drawbench_campaign` here, **after stopping the v2 worker**. Then:
+- 140 tests pass on CPU with the toy backend (`python -m pytest -q`).
+- Smoke tests on GPU, all eight arms, 2 trials and 2 prompts: SDXL-Turbo and SANA-Sprint, no
+  failure. Per prompt: gradient-free arms 51-63 s (SDXL-Turbo) and 91-111 s (SANA-Sprint) for 240
+  evaluations; AdamW 0.64 and 1.24 s per step without checkpointing. AdamW on SANA-Sprint
+  reached 41.6 GB of the 48 GB.
+- The non-finite gradient on real data: the two AdamW batches that failed in v2 were resumed on a
+  copy of the v2 results; the prompt ended with `non_finite_gradient` (after 10 and 37 of its 80
+  steps) and the batch went on.
+- Not exercised with v3: a full SD 1.5 unit (its code path is the v2 one, which ran for days).
 
-```bash
-python scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml status
-python scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml worker --gpus 0,1,2 --retry-failed
-```
+## Cost (measured timings)
 
-`--retry-failed` resumes the two failed AdamW batches from their checkpoints: the prompt that
-failed now stops with `non_finite_gradient` and the remaining prompts run.
-
-## Smoke test (do this first, on a free GPU)
-
-```bash
-python -m pytest -q
-python scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml --smoke --only 'sdxl_turbo__*__clipscore' worker --gpus 0
-python scripts/campaign.py --spec configs/campaign/drawbench_v3.yaml --smoke status
-```
-
-It writes to `runs/drawbench_campaign_smoke` (2 trials, 2 tuning prompts, 2 DrawBench prompts) and
-exercises all eight arms on SDXL-Turbo, including AdamW without checkpointing at 120 and 240
-steps and the time-matched budget of `snes_ext`. Check in the log that `snes_ext` starts last and
-prints its budget, and that `batch_tuned.yaml` of `snes_ext` has the parameters of `snes`.
-
-Not validated without a GPU: memory of AdamW without checkpointing on SDXL-Turbo and SANA-Sprint
-at 240 steps; the non-finite-gradient path with the real models (tested with a toy objective whose
-gradient is NaN); the time-matched budget with real timings.
-
-## Cost of the two new arms on SD 1.5 (from the v2 campaign on crai04)
-
-AdamW at 80 steps took about 40 h to tune and 43 h for the 200 prompts (about 11 s per step). At
-240 steps that is roughly 5 days of tuning and 5 days of batch per metric and GPU; `snes_ext` is
-one batch of about the same length (no tuning). On the few-step models both are hours to a couple
-of days.
+About 120 GPU-days in all: SD 1.5 about 97, SANA-Sprint 15, SDXL-Turbo 8. The longest unit is
+`adamw240` on SD 1.5 (about 11 days), which bounds the campaign from below. With 3 GPUs per
+machine: about 40 days on one machine, 20 on two, 13 on three, 11 on four.
 
 ## Things to know
 
-- Timings are wall-clock. `time_matched_budget` assumes both source units ran one unit per GPU on
-  the same kind of GPU.
-- With a static plan over hosts that do not share a filesystem (crai04 / crai03), the host that
-  runs a `snes_ext` unit needs the finished `snes` and `adamw240` units of the same model and
-  metric: rsync them to it first, then run the worker again. Until then the worker logs the unit
-  as "left for a later run" and does nothing with it.
-- The three AdamW studies on SD 1.5 picked the same trial number (12), and CLIPScore and
+- A prompt that stops with `non_finite_gradient` loses the rest of its budget (in the two real
+  cases, 70 and 43 of 80 steps). In v2 on SD 1.5 it happened once in the first 132 prompts of the
+  CLIPScore batch, once in the first 187 of ImageReward and never in the 200 of HPSv2: a small
+  effect on a mean over 200 prompts, but a handicap for AdamW. Report the counts.
+- The three AdamW studies of v2 on SD 1.5 picked the same trial number (12), and CLIPScore and
   ImageReward got identical parameters. This is the TPE sampler with the same seed proposing the
   same point when the earlier trials rank the same way; it is not a shared study.
 - One seed fixes the initial noise and the optimiser's random stream for all prompts
   (`evaluation.test_seeds` can score the result on other noise seeds at little cost).
+- CoSyNE with Cauchy mutation produces some candidates with a non-finite score (24 warnings in
+  the SDXL-Turbo smoke test); they are treated as the worst value. Already so in v2.

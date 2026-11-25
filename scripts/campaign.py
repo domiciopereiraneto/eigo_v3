@@ -579,8 +579,12 @@ def unit_groups(spec: Dict, units: List[str]) -> Dict[str, str]:
 
 def make_plan(spec: Dict, workers: List[Tuple[str, str, float]], units: List[str],
               pins: Optional[List[Tuple[str, str]]] = None) -> Dict:
-    """Assign units to GPU slots: costliest first, each to the slot that would finish it first (LPT),
-    with every group of units tied by derivations kept on one host.
+    """Assign units to GPU slots, balanced by estimated cost.
+
+    Units tied by derivations form a group that stays on one host (separate filesystems). Groups are
+    spread over the hosts first, costliest first, each to the host that stays least loaded for its
+    number of GPUs; then, within a host, units go costliest first to the slot that would finish them
+    first (LPT).
 
     ``pins``: (glob, host) pairs: matching units (and the units tied to them) go to that host only,
     e.g. the units whose partial results already are on a host.
@@ -588,8 +592,9 @@ def make_plan(spec: Dict, workers: List[Tuple[str, str, float]], units: List[str
     loads = [0.0] * len(workers)
     assigned: List[List[str]] = [[] for _ in workers]
     group = unit_groups(spec, units)
+    hosts = list(dict.fromkeys(w[0] for w in workers))
+    capacity = {h: sum(w[2] for w in workers if w[0] == h) for h in hosts}
     host_of: Dict[str, str] = {}
-    hosts = {w[0] for w in workers}
     for u in units:
         for pattern, host in pins or []:
             if fnmatch.fnmatch(u, pattern):
@@ -598,12 +603,20 @@ def make_plan(spec: Dict, workers: List[Tuple[str, str, float]], units: List[str
                 if host_of.setdefault(group[u], host) != host:
                     raise SystemExit(f"--pin {pattern}={host}: {u} is tied to units pinned to "
                                      f"'{host_of[group[u]]}' (derived units stay with their sources)")
+    cost: Dict[str, float] = {}
     for u in units:
-        slots = [k for k in range(len(workers)) if host_of.get(group[u]) in (None, workers[k][0])]
+        cost[group[u]] = cost.get(group[u], 0.0) + unit_cost(spec, u)
+    host_load = {h: sum(c for g, c in cost.items() if host_of.get(g) == h) for h in hosts}
+    for g in sorted((g for g in cost if g not in host_of), key=lambda g: (-cost[g], g)):
+        h = min(hosts, key=lambda h: ((host_load[h] + cost[g]) / capacity[h], hosts.index(h)))
+        host_of[g] = h
+        host_load[h] += cost[g]
+    # a worker runs the derived units of a slot after its other units, whatever their order here
+    for u in sorted(units, key=lambda u: (-unit_cost(spec, u), u)):
+        slots = [k for k in range(len(workers)) if workers[k][0] == host_of[group[u]]]
         i = min(slots, key=lambda k: (loads[k] + unit_cost(spec, u) / workers[k][2], k))
         loads[i] += unit_cost(spec, u) / workers[i][2]
         assigned[i].append(u)
-        host_of.setdefault(group[u], workers[i][0])
     return {"spec": spec["name"], "slots": [
         {"host": h, "gpu": g, "speed": s, "est_load": round(loads[i], 3), "units": assigned[i]}
         for i, (h, g, s) in enumerate(workers)]}

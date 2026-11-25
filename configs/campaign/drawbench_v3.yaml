@@ -26,12 +26,21 @@
 #                             methods, 2-3x their compute), with its OWN study at 240 steps.
 #                             Checkpointing as for adamw (on for sd15, off for the others).
 #   snes_ext                : SNES with the parameters tuned for `snes` (no study of its own),
-#                             run for as long as adamw240 takes on the same model and metric:
-#                             whole generations that fit its mean per-prompt search time.
-#                             A derived unit: it starts when <model>__snes__<metric> and
-#                             <model>__adamw240__<metric> are finished (campaign.py,
-#                             "Derived units"). Same seed and parameters as snes, so its
-#                             first 15 generations are the snes run.
+#                             run for a fixed, longer budget: 90 generations on sd15, 45 on
+#                             sdxl_turbo, 55 on sana_sprint. The budget covers both points
+#                             the paper reports, read from the same run (every evaluation
+#                             records the best so far): the theoretical one (the forward-
+#                             equivalents of adamw240: 240 x 3 = 720 evaluations on sd15,
+#                             240 x 2 = 480 on the others) and the measured one (the
+#                             evaluations done in the wall-clock time adamw240 takes; about
+#                             62-86 generations on sd15, 41 on sdxl_turbo, 48 on sana_sprint,
+#                             measured on RTX A6000 on 2026-11-25). A derived unit: it only
+#                             needs <model>__snes__<metric> tuned (campaign.py, "Derived
+#                             units"). Same seed and parameters as snes, so its first 15
+#                             generations are the snes run. Runs keep their checkpoints: if a
+#                             budget turns out short, raise max_evaluations, delete the unit's
+#                             state/<unit>.batch.done and run the worker again; every prompt
+#                             resumes and only the extra generations are computed.
 # =============================================================================
 
 name: drawbench_campaign
@@ -93,7 +102,7 @@ models:
     optimizer_overrides:              # no activation checkpointing: 1 step ~ 2 forwards -> 240 / 2
       adamw: {max_evaluations: 120, backend: {gradient_checkpointing: false}}
       adamw240: {cost: 2.8, backend: {gradient_checkpointing: false}}
-      snes_ext: {cost: 1.45}
+      snes_ext: {cost: 1.65, max_evaluations: 720}     # 45 generations
   sana_sprint:
     cost: 0.2
     backend:
@@ -108,7 +117,7 @@ models:
     optimizer_overrides:              # no activation checkpointing: 1 step ~ 2 forwards -> 240 / 2
       adamw: {max_evaluations: 120, backend: {gradient_checkpointing: false}}
       adamw240: {cost: 2.8, backend: {gradient_checkpointing: false}}
-      snes_ext: {cost: 1.45}
+      snes_ext: {cost: 1.65, max_evaluations: 880}     # 55 generations
 
 # Per optimizer: fixed params, budget, and the Optuna search space (dotted config paths).
 optimizers:
@@ -194,14 +203,13 @@ optimizers:
       optimizer.params.lr_mean: {type: float, low: 0.2, high: 2.0}
       optimizer.params.lr_sigma: {type: float, low: 0.001, high: 0.5, log: true}
 
-  # SNES for as long as adamw240 takes (derived unit: no study, time-matched budget).
+  # SNES with a longer, fixed budget (derived unit: no study of its own). See the header.
   snes_ext:
     name: snes
-    cost: 2.4
-    max_evaluations: 240              # replaced by the time-matched budget (never fewer than snes used)
+    cost: 3.2
+    max_evaluations: 1440             # 90 generations (sd15); the few-step models override it
     params: {popsize: 16, antithetic: false}   # must be the fixed params of `snes`
     tune_from: snes
-    match_time_of: adamw240
 
 tuning:
   n_trials: 30

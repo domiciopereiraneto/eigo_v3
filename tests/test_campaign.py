@@ -71,8 +71,13 @@ def test_snes_ext_is_snes_with_another_budget(spec, model):
     tune, ext = campaign.build_configs(spec, unit(model, "snes_ext"))
     _, snes = campaign.build_configs(spec, unit(model, "snes"))
     assert tune is None
-    assert campaign.unit_deps(spec, unit(model, "snes_ext")) == {
-        "tune_from": unit(model, "snes"), "match_time_of": unit(model, "adamw240")}
+    # a fixed budget: it only needs the study of snes, not the timings of adamw240
+    assert campaign.unit_deps(spec, unit(model, "snes_ext")) == {"tune_from": unit(model, "snes"), "match_time_of": None}
+    budget = ext["budget"]["max_evaluations"]
+    assert budget == {"sd15": 1440, "sdxl_turbo": 720, "sana_sprint": 880}[model] and budget % 16 == 0
+    # ... and covers the theoretical point: the forward-equivalents of AdamW with 240 steps
+    _, long = campaign.build_configs(spec, unit(model, "adamw240"))
+    assert budget >= 240 * gradient_factor(long["backend"]["gradient_checkpointing"])
     # same run definition (the fingerprint leaves the budget out): its first generations are the snes run
     assert config_from_dict(ext).fingerprint() == config_from_dict(snes).fingerprint()
 
@@ -113,10 +118,29 @@ def test_time_matched_budget(spec):
 
 # ------------------------------------------------------------------ the worker
 def _small(spec, optimizers):
+    """One model and metric; snes_ext made time-matched (the spec itself gives it a fixed budget)."""
     spec["models"] = {"sdxl_turbo": spec["models"]["sdxl_turbo"]}
     spec["metrics"] = {"clipscore": spec["metrics"]["clipscore"]}
     spec["optimizers"] = {k: spec["optimizers"][k] for k in optimizers}
+    if "snes_ext" in spec["optimizers"]:
+        spec["optimizers"]["snes_ext"]["match_time_of"] = "adamw240"
     return spec
+
+
+def test_worker_runs_a_fixed_budget_derived_unit_once_its_source_is_tuned(spec, monkeypatch):
+    spec["models"] = {"sdxl_turbo": spec["models"]["sdxl_turbo"]}
+    spec["metrics"] = {"clipscore": spec["metrics"]["clipscore"]}
+    spec["optimizers"] = {k: spec["optimizers"][k] for k in ("snes", "snes_ext")}
+    log = []
+    monkeypatch.setattr(campaign.Worker, "_run", _fake_eigo(log))
+    monkeypatch.setattr(campaign.signal, "signal", lambda *a: None)
+    campaign.Worker(spec, args()).run([("h:0#0", "0", campaign.select_units(spec, None))])
+    ext = unit("sdxl_turbo", "snes_ext")
+    assert log == [("tune", unit("sdxl_turbo", "snes"), 240), ("batch", unit("sdxl_turbo", "snes"), 240),
+                   ("batch", ext, 720)]  # the spec's fixed budget, with the parameters of snes
+    tuned = yaml.safe_load(campaign.Paths(spec, ext).batch_tuned_cfg.read_text())
+    snes = yaml.safe_load(campaign.Paths(spec, unit("sdxl_turbo", "snes")).batch_tuned_cfg.read_text())
+    assert tuned["optimizer"] == snes["optimizer"] and tuned["budget"]["max_evaluations"] == 720
 
 
 def _fake_eigo(log):
@@ -206,7 +230,8 @@ def test_plan_keeps_derived_units_with_their_sources_and_honours_pins(spec):
         for dep in campaign.unit_deps(spec, u).values():
             if dep is not None:
                 assert host[dep] == host[u], (u, dep)
-    assert len({s["host"] for s in plan["slots"] if s["units"]}) == 3  # and the load is still spread
+    loads = [s["est_load"] for s in plan["slots"]]
+    assert min(loads) > 0 and max(loads) < 1.5 * sum(loads) / len(loads)  # and the load is spread evenly
 
 
 def test_plan_rejects_a_pin_that_splits_a_group(spec):
