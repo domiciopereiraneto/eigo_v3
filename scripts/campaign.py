@@ -113,7 +113,9 @@ def _objectives(spec: Dict, guide: str, cross: bool) -> Dict:
 def build_configs(spec: Dict, unit: str) -> Tuple[Dict, Dict]:
     """(tune config, batch config without the tuned parameters) as plain dicts."""
     m, o, g = unit.split(SEP)
-    model, opt, out = spec["models"][m], spec["optimizers"][o], spec["_out"]
+    model, out = spec["models"][m], spec["_out"]
+    # per-model optimizer overrides (models.<m>.optimizer_overrides.<o>), e.g. a different budget
+    opt = _merge(spec["optimizers"][o], model.get("optimizer_overrides", {}).get(o, {}))
     common = spec.get("common", {})
     base = {
         "experiment": _merge(common.get("experiment", {}), {"name": unit}),
