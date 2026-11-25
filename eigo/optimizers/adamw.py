@@ -55,6 +55,10 @@ class AdamW(GradientOptimizer):
         self.opt.zero_grad(set_to_none=True)
         (-fitness).backward()
         if self.param.grad is None or not torch.isfinite(self.param.grad).all():
+            # leave the parameter and the Adam moments untouched: the runner ends this prompt's
+            # run with the best point found so far (stop_reason "non_finite_gradient")
+            self.last_grad_norm = float("nan")
+            self.opt.zero_grad(set_to_none=True)
             raise FloatingPointError("Non-finite or missing gradient; is every objective differentiable?")
         if self.grad_clip:
             self.last_grad_norm = float(torch.nn.utils.clip_grad_norm_([self.param], float(self.grad_clip)))

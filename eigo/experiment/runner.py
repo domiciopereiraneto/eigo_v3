@@ -21,6 +21,12 @@ Budget semantics: a generation is only started if all its candidates fit in
 ``max_evaluations``; the unmodified-prompt baseline is not counted. Time is
 wall-clock of the search (models are loaded once, outside the run).
 
+``summary.json`` records why the run stopped (``stop_reason``): ``max_evaluations``,
+``max_generations``, ``time_limit``, ``optimizer_stop`` or ``non_finite_gradient``. The
+last one means a gradient-based optimiser got a non-finite gradient: that evaluation is
+kept, the run of this prompt ends with the best found so far, and a batch goes on with
+the next prompt.
+
 ``experiment.n_runs`` > 1 repeats the search with optimiser seeds
 ``optimizer.seed + r``; run 0 uses the given directory, run r the sibling
 ``<dir>__runXX``.
@@ -357,7 +363,17 @@ class PromptRun:
                 X = x.detach().cpu().numpy().astype(np.float64).copy()
                 fitness, batch = evaluator.evaluate_differentiable(x)
                 t1 = time.perf_counter()
-                opt.step(fitness)
+                try:
+                    opt.step(fitness)
+                except FloatingPointError as e:
+                    # The point itself was rendered and scored (it may even be the best so far);
+                    # only the update failed. Keep what this prompt found and stop it here, so
+                    # that one bad gradient does not abort a whole batch (eigo 3.0).
+                    self.generation += 1
+                    self._record(batch, X, self.generation, time.perf_counter() - t1, opt.info(), None)
+                    self._log_generation(self.history[-1])
+                    self.log(f"stopping this prompt after {self.evaluations} evaluations: {e}")
+                    return "non_finite_gradient"
                 t_opt = time.perf_counter() - t1
             else:
                 X = opt.ask()

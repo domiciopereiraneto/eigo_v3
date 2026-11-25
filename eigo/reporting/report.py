@@ -163,6 +163,10 @@ def report_run(run_dir) -> None:
 
 
 # ------------------------------------------------------------------- batch
+#: stop reasons that end a run before its budget is used (reported per batch)
+EARLY_STOPS = ("non_finite_gradient", "optimizer_stop")
+
+
 def collect_runs(batch_dir: Path) -> List[Path]:
     return sorted(p.parent for p in (Path(batch_dir) / "prompts").glob("*/summary.json"))
 
@@ -170,7 +174,7 @@ def collect_runs(batch_dir: Path) -> List[Path]:
 def run_row(d: Path, s: Dict, objectives: List[str]) -> Dict:
     """One row of per-run values (search and, if present, held-out test seeds)."""
     row = {"run_dir": d.name, "prompt": s["prompt"], "category": (s.get("meta") or {}).get("category"),
-           "run": int((s.get("meta") or {}).get("run", 0)),
+           "run": int((s.get("meta") or {}).get("run", 0)), "stop_reason": s.get("stop_reason"),
            "evaluations": s["evaluations"], "generations": s["generations"],
            "fitness_baseline": s["baseline"]["fitness"], "fitness_best": s["best"]["fitness"],
            "fitness_improvement": s["improvement"]["fitness"], "time_total_s": s["time"]["total_s"],
@@ -295,6 +299,11 @@ def report_batch(batch_dir) -> Optional[Dict]:
                      f"(search seeds {s0.get('seeds')}).\n")
     if s0.get("eval_only"):
         notes.append(f"Held-out scorers (not optimised): {', '.join(s0['eval_only'])}.\n")
+    stops = {str(k): int(v) for k, v in per_run["stop_reason"].fillna("unknown").value_counts().items()}
+    early = {k: v for k, v in stops.items() if k in EARLY_STOPS}
+    if early:
+        notes.append("Runs that stopped before using their budget (the best found so far is kept): "
+                     + ", ".join(f"{v} x `{k}`" for k, v in early.items()) + f" of {n_runs}.\n")
     md = [f"# Batch report — {batch_dir.name}\n",
           f"{over} · backend `{summaries[0]['backend']}` ({summaries[0]['model_id']}) · optimiser "
           f"`{label}` {summaries[0]['optimizer_params']} · objectives {', '.join(objectives)} · "
@@ -309,7 +318,7 @@ def report_batch(batch_dir) -> Optional[Dict]:
           "\nPer-prompt values: `per_prompt.csv` (per run: `per_run.csv`); full metric table: `metrics.csv`.\n"]
     (batch_dir / "report.md").write_text("\n".join(md))
     out = {"n_prompts": n_prompts, "n_runs": n_runs, "metrics": metrics.to_dict(orient="index"),
-           "time": times.to_dict(orient="index"), "total_time_s": total_time}
+           "time": times.to_dict(orient="index"), "total_time_s": total_time, "stop_reasons": stops}
     write_json(batch_dir / "aggregate.json", out)
     print(f"[eigo] batch report -> {batch_dir / 'report.md'}")
     return out
