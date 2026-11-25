@@ -13,7 +13,8 @@ Run directory layout::
     best_genotype.npy     best genotype
     best_embeddings.pt    decoded best embeddings + fixed tensors (re-render later)
     checkpoint.pt         resumable state (written atomically)
-    summary.json          final metrics, written when the run stops (incl. held-out test seeds, cost)
+    summary.json          final metrics, written when the run stops (incl. held-out test seeds, cost,
+                          and the machine: host and GPU model)
     calibration.json      zscore statistics (standalone runs; batches keep it in the batch dir)
     plots/                evolution charts
 
@@ -437,6 +438,7 @@ class PromptRun:
                 "test_s": t_test,  # held-out re-rendering, not part of total_s
             },
             "cost": evaluation_cost(cfg, self.ctx.backend, opt, self.evaluations, total),
+            "machine": machine_info(self.ctx.backend.device),
             "seeds": list(cfg.evaluation.seeds),
             "eval_only": self.ctx.suite.eval_only_names,
             "normalization": {"type": cfg.objectives.normalization,
@@ -457,6 +459,22 @@ class PromptRun:
         self.log(f"done ({stop_reason}): best {self.best['fitness']:.4f} vs baseline "
                  f"{self.baseline['fitness']:.4f} in {total:.1f}s -> {self.out}")
         return summary
+
+
+def machine_info(device) -> Dict[str, Any]:
+    """Where a run was made: wall-clock times only compare between runs on the same GPU model."""
+    import socket
+
+    info: Dict[str, Any] = {"host": socket.gethostname().split(".")[0], "gpu": None, "gpu_memory_gb": None,
+                            "torch": torch.__version__}
+    try:
+        d = torch.device(device)
+        if d.type == "cuda" and torch.cuda.is_available():
+            info["gpu"] = torch.cuda.get_device_name(d)
+            info["gpu_memory_gb"] = round(torch.cuda.get_device_properties(d).total_memory / 2 ** 30, 1)
+    except Exception:  # never lose a finished run over a hardware query
+        pass
+    return info
 
 
 def saved_baseline_counts(run_dir) -> Optional[bool]:

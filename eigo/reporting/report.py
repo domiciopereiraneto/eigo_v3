@@ -180,6 +180,8 @@ def run_row(d: Path, s: Dict, objectives: List[str]) -> Dict:
            "fitness_improvement": s["improvement"]["fitness"], "time_total_s": s["time"]["total_s"],
            "time_generate_s": s["time"]["generate_s"], "time_score_s": s["time"]["score_s"],
            "time_optimizer_s": s["time"]["optimizer_s"], "time_per_eval_s": s["time"]["per_evaluation_s"]}
+    machine = s.get("machine") or {}  # absent in runs made before eigo 3.0
+    row["host"], row["gpu"] = machine.get("host"), machine.get("gpu")
     cost = s.get("cost") or {}
     row["nfe_equiv_total"] = cost.get("nfe_equiv_total", np.nan)
     row["nfe_equiv_per_eval"] = cost.get("nfe_equiv_per_evaluation", np.nan)
@@ -304,6 +306,13 @@ def report_batch(batch_dir) -> Optional[Dict]:
     if early:
         notes.append("Runs that stopped before using their budget (the best found so far is kept): "
                      + ", ".join(f"{v} x `{k}`" for k, v in early.items()) + f" of {n_runs}.\n")
+    where = (per_run["host"].fillna("unknown host") + " / " + per_run["gpu"].fillna("unknown GPU")).value_counts()
+    machines = {str(k): int(v) for k, v in where.items()}
+    gpus = sorted(set(per_run["gpu"].dropna()))
+    if len(gpus) > 1:
+        notes.append(f"**Runs were made on different GPU models ({', '.join(gpus)}): their wall-clock times do "
+                     "not compare.** NFE-equivalents do.\n")
+    notes.append("Machines: " + "; ".join(f"{k} ({v} runs)" for k, v in machines.items()) + ".\n")
     md = [f"# Batch report — {batch_dir.name}\n",
           f"{over} · backend `{summaries[0]['backend']}` ({summaries[0]['model_id']}) · optimiser "
           f"`{label}` {summaries[0]['optimizer_params']} · objectives {', '.join(objectives)} · "
@@ -318,7 +327,8 @@ def report_batch(batch_dir) -> Optional[Dict]:
           "\nPer-prompt values: `per_prompt.csv` (per run: `per_run.csv`); full metric table: `metrics.csv`.\n"]
     (batch_dir / "report.md").write_text("\n".join(md))
     out = {"n_prompts": n_prompts, "n_runs": n_runs, "metrics": metrics.to_dict(orient="index"),
-           "time": times.to_dict(orient="index"), "total_time_s": total_time, "stop_reasons": stops}
+           "time": times.to_dict(orient="index"), "total_time_s": total_time, "stop_reasons": stops,
+           "machines": machines}
     write_json(batch_dir / "aggregate.json", out)
     print(f"[eigo] batch report -> {batch_dir / 'report.md'}")
     return out

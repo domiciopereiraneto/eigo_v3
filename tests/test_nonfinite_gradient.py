@@ -72,6 +72,9 @@ def test_batch_goes_on_after_a_non_finite_gradient(toy_cfg, tmp_path, monkeypatc
     assert agg["stop_reasons"] == {"non_finite_gradient": 1, "max_evaluations": 1}
     assert list(pd.read_csv(batch / "per_run.csv")["stop_reason"]) == ["non_finite_gradient", "max_evaluations"]
     assert "non_finite_gradient" in (batch / "report.md").read_text()
+    # where the runs were made is recorded (wall-clock times only compare on the same GPU model)
+    assert all(isinstance(s["machine"]["host"], str) and s["machine"]["gpu"] is None for s in summaries)  # CPU
+    assert sum(agg["machines"].values()) == 2 and "Machines:" in (batch / "report.md").read_text()
     # nothing is repeated on a second call, and the early stop is still reported
     again = run_batch(cfg, batch)
     assert [s["evaluations"] for s in again] == [3, 6] and calls["n"] == 3 + 6

@@ -38,6 +38,11 @@ name: drawbench_campaign
 output_dir: runs/drawbench_campaign   # tuning/<unit>, drawbench/<unit>, configs/, logs/, state/, claims/
 seed: 42                              # optimiser seed, noise seed, DiffusionDB shuffle seed, Optuna sampler seed
 
+# Budgets follow the theoretical cost (forward-equivalents); wall-clock times are reported too.
+# For the times to compare, every unit runs on the same GPU model, one unit per GPU: a worker
+# refuses a GPU whose nvidia-smi name does not contain this (override: --any-gpu).
+gpu_name: RTX A6000
+
 # Merged into every generated config.
 common:
   experiment:
@@ -61,8 +66,10 @@ metrics:
 independent_metrics:
   pickscore: {type: pickscore}
 
-# `cost` is a relative per-unit time estimate used only by `plan` to balance GPUs.
-# Measure one unit per model and adjust before planning a large multi-host run.
+# `cost` is a relative per-unit time estimate used only by `plan` to balance GPUs:
+# cost of a unit = cost of its model x cost of its optimizer. Measured on RTX A6000 (crai04,
+# 2026-11-25): 1.0 = one gradient-free unit on SD 1.5, tuning + the 200 prompts = about 54 h.
+cost_unit_days: 2.25                  # GPU-days per unit of cost (`plan` prints days per slot)
 models:
   sd15:
     cost: 1.0
@@ -76,7 +83,7 @@ models:
       batch_size: 8
     search_space: {tokens: all, scale_mode: std}
   sdxl_turbo:
-    cost: 0.15
+    cost: 0.11
     backend:
       name: sdxl
       model_id: stabilityai/sdxl-turbo
@@ -85,9 +92,10 @@ models:
     search_space: {components: [prompt_embeds, pooled_prompt_embeds], tokens: all, scale_mode: std}
     optimizer_overrides:              # no activation checkpointing: 1 step ~ 2 forwards -> 240 / 2
       adamw: {max_evaluations: 120, backend: {gradient_checkpointing: false}}
-      adamw240: {backend: {gradient_checkpointing: false}}
+      adamw240: {cost: 2.8, backend: {gradient_checkpointing: false}}
+      snes_ext: {cost: 1.45}
   sana_sprint:
-    cost: 0.4
+    cost: 0.2
     backend:
       name: sana_sprint
       model_id: Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers
@@ -99,13 +107,14 @@ models:
     search_space: {tokens: active, scale_mode: std}
     optimizer_overrides:              # no activation checkpointing: 1 step ~ 2 forwards -> 240 / 2
       adamw: {max_evaluations: 120, backend: {gradient_checkpointing: false}}
-      adamw240: {backend: {gradient_checkpointing: false}}
+      adamw240: {cost: 2.8, backend: {gradient_checkpointing: false}}
+      snes_ext: {cost: 1.45}
 
 # Per optimizer: fixed params, budget, and the Optuna search space (dotted config paths).
 optimizers:
   adamw:
     name: adamw
-    cost: 1.0
+    cost: 1.5
     max_evaluations: 80
     # Activation checkpointing per denoiser call + VAE decode (eigo's backend.gradient_checkpointing).
     # Required for SD 1.5 at 50 steps: measured on an RTX A6000 (48 GB) with all 4 scorers loaded,
@@ -121,7 +130,7 @@ optimizers:
   # that is best for 80 or 120 steps is not the best for 240.
   adamw240:
     name: adamw
-    cost: 3.0
+    cost: 4.7
     max_evaluations: 240
     backend: {gradient_checkpointing: true}
     params: {init_std: 0.0}
@@ -188,7 +197,7 @@ optimizers:
   # SNES for as long as adamw240 takes (derived unit: no study, time-matched budget).
   snes_ext:
     name: snes
-    cost: 1.5
+    cost: 2.4
     max_evaluations: 240              # replaced by the time-matched budget (never fewer than snes used)
     params: {popsize: 16, antithetic: false}   # must be the fixed params of `snes`
     tune_from: snes

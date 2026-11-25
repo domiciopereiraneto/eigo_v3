@@ -192,3 +192,44 @@ def test_deps_state(spec):
         m.parent.mkdir(parents=True, exist_ok=True)
         m.write_text("x")
     assert w.deps_state(ext) == "ready"
+
+
+# ------------------------------------------------------------ several machines
+def test_plan_keeps_derived_units_with_their_sources_and_honours_pins(spec):
+    workers = [("a", "0", 1.0), ("a", "1", 1.0), ("b", "0", 1.0), ("b", "1", 1.0), ("c", "0", 1.0)]
+    units = campaign.select_units(spec, None)
+    plan = campaign.make_plan(spec, workers, units, pins=[("sd15__ga__*", "b"), ("sd15__adamw__*", "b")])
+    host = {u: s["host"] for s in plan["slots"] for u in s["units"]}
+    assert sorted(host) == sorted(units)  # every unit exactly once
+    assert all(host[u] == "b" for u in units if u.startswith(("sd15__ga__", "sd15__adamw__")))
+    for u in units:  # separate filesystems: a derived unit needs its sources' results on its own host
+        for dep in campaign.unit_deps(spec, u).values():
+            if dep is not None:
+                assert host[dep] == host[u], (u, dep)
+    assert len({s["host"] for s in plan["slots"] if s["units"]}) == 3  # and the load is still spread
+
+
+def test_plan_rejects_a_pin_that_splits_a_group(spec):
+    workers = [("a", "0", 1.0), ("b", "0", 1.0)]
+    with pytest.raises(SystemExit):
+        campaign.make_plan(spec, workers, campaign.select_units(spec, None),
+                           pins=[("sd15__snes__clipscore", "a"), ("sd15__snes_ext__clipscore", "b")])
+    with pytest.raises(SystemExit):
+        campaign.make_plan(spec, workers, campaign.select_units(spec, None), pins=[("sd15__ga__*", "nowhere")])
+
+
+def test_same_gpu_model_is_enforced(spec, monkeypatch, capsys):
+    assert spec["gpu_name"] == "RTX A6000"
+    monkeypatch.setattr(campaign, "gpu_names", lambda: {"0": "NVIDIA RTX A6000", "1": "NVIDIA GeForce RTX 3090"})
+    campaign.check_gpus(spec, ["0", "0"])  # the expected model: fine
+    with pytest.raises(SystemExit) as e:
+        campaign.check_gpus(spec, ["0", "1"])
+    assert "RTX 3090" in str(e.value) and "--any-gpu" in str(e.value)
+    campaign.check_gpus(spec, ["1"], any_gpu=True)  # explicit override
+    campaign.check_gpus(spec, ["7"])  # unknown index: a warning, not a refusal
+    assert "cannot read the model of GPU 7" in capsys.readouterr().out
+    monkeypatch.setattr(campaign, "gpu_names", lambda: {})
+    campaign.check_gpus(spec, ["0"])  # no nvidia-smi: warn only
+    del spec["gpu_name"]
+    monkeypatch.setattr(campaign, "gpu_names", lambda: {"0": "anything"})
+    campaign.check_gpus(spec, ["0"])  # no requirement in the spec

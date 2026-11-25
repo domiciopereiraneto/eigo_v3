@@ -1,7 +1,8 @@
 # eigo v3: inference-time optimisation of prompt embeddings
 
 What changed from v2, the experimental protocol of the DrawBench campaign and what still has to be
-checked on a GPU: [V3_CHANGES.md](V3_CHANGES.md).
+checked on a GPU: [V3_CHANGES.md](V3_CHANGES.md). Running the campaign over several machines:
+[GUIA_CAMPANHA_V3.md](GUIA_CAMPANHA_V3.md).
 
 `eigo` searches over the **prompt embeddings** of a **frozen** text-to-image diffusion model so that
 the generated image maximises one or several learned image-quality / alignment scores.

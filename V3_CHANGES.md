@@ -45,8 +45,20 @@ tuned for 240 evaluations on a longer run is conservative for SNES; say so in th
    `runs/<campaign>/configs/<unit>/batch_tuned.yaml`.
 4. `configs/campaign/` is now tracked, except `plan*.yaml` (`.gitignore`). `drawbench.yaml` is the
    v2 spec as it was on 2026-11-25; `drawbench_v3.yaml` adds `adamw240` and `snes_ext`.
-5. Tests: `tests/test_nonfinite_gradient.py`, `tests/test_campaign.py`.
-6. Version 3.0.0.
+5. **Several machines** (`scripts/campaign.py`, `eigo/experiment/runner.py`, reports):
+   - `plan` leaves out finished units, keeps a derived unit on the host of the units it depends
+     on (separate filesystems), takes `--pin 'GLOB=HOST'` for units whose partial results already
+     are on a host, and prints days per GPU slot (`cost_unit_days`; the costs in the spec are the
+     measured ones).
+   - `gpu_name: RTX A6000` in the spec: a worker refuses a GPU of another model (`--any-gpu`
+     overrides), because wall-clock times are reported and only compare on equal hardware.
+   - Every `summary.json` records the machine (host, GPU model and memory); `per_run.csv` has
+     `host` and `gpu`, `aggregate.json` has `machines`, and `report.md` warns when a batch mixes
+     GPU models.
+6. Tests: `tests/test_nonfinite_gradient.py`, `tests/test_campaign.py`.
+7. Version 3.0.0.
+
+How to run the campaign over several machines, step by step: `GUIA_CAMPANHA_V3.md` (in Portuguese).
 
 ## What v3 keeps, on purpose
 

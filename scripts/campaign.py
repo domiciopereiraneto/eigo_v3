@@ -26,7 +26,11 @@ Two ways to distribute the work
 
       python scripts/campaign.py plan --workers crai04:0,1,2 otherhost:0,1@2.0 -o plan.yaml
       python scripts/campaign.py worker --plan plan.yaml --host otherhost   # on otherhost
-      rsync -a otherhost:eigo_v2/runs/drawbench_campaign/ runs/drawbench_campaign/
+      rsync -a otherhost:eigo_v3/runs/drawbench_campaign/ runs/drawbench_campaign/
+
+  ``plan`` leaves out the units already finished in this copy of <output_dir>, keeps a derived unit on
+  the host of the units it depends on, and takes ``--pin 'GLOB=HOST'`` for units that must stay on a
+  host (their partial results are there). With ``cost_unit_days`` in the spec it prints days per slot.
 
   ``@2.0`` marks a GPU twice as fast as the reference. A GPU listed twice (``0,0``) runs two units at
   once on it. A host may still use claims with a plan, so re-planning never double-runs a unit locally.
@@ -48,6 +52,8 @@ the derived unit for a later run. Its budget is computed once and then kept (``c
 
 Useful options (before the subcommand): ``--only 'sdxl_turbo__*,*__hpsv2'`` (globs), ``--stage tune`` (tune everything
 first), ``--smoke`` (tiny trials/prompts into <output_dir>_smoke), ``--dry-run``, ``--retry-failed``.
+If the spec has ``gpu_name`` (e.g. "RTX A6000"), a worker refuses GPUs of another model, because the
+campaign reports wall-clock times; ``--any-gpu`` overrides it.
 Stop with Ctrl-C (or kill the worker): running units are terminated and their claims released; a
 re-run resumes them from their checkpoints. Logs: <output_dir>/logs/<unit>.log.
 """
@@ -553,16 +559,83 @@ def parse_workers(specs: List[str]) -> List[Tuple[str, str, float]]:
     return out
 
 
-def make_plan(spec: Dict, workers: List[Tuple[str, str, float]], units: List[str]) -> Dict:
+def unit_groups(spec: Dict, units: List[str]) -> Dict[str, str]:
+    """unit -> representative of its group. A derived unit and the units it depends on form a group:
+    they need each other's results, so with separate filesystems they must run on the same host."""
+    parent = {u: u for u in units}
+
+    def find(u: str) -> str:
+        while parent[u] != u:
+            parent[u] = parent[parent[u]]
+            u = parent[u]
+        return u
+
+    for u in units:
+        for dep in unit_deps(spec, u).values():
+            if dep is not None and dep in parent:
+                parent[find(u)] = find(dep)
+    return {u: find(u) for u in units}
+
+
+def make_plan(spec: Dict, workers: List[Tuple[str, str, float]], units: List[str],
+              pins: Optional[List[Tuple[str, str]]] = None) -> Dict:
+    """Assign units to GPU slots: costliest first, each to the slot that would finish it first (LPT),
+    with every group of units tied by derivations kept on one host.
+
+    ``pins``: (glob, host) pairs: matching units (and the units tied to them) go to that host only,
+    e.g. the units whose partial results already are on a host.
+    """
     loads = [0.0] * len(workers)
     assigned: List[List[str]] = [[] for _ in workers]
-    for u in units:  # LPT: costliest unit to the slot that would finish it first
-        i = min(range(len(workers)), key=lambda k: (loads[k] + unit_cost(spec, u) / workers[k][2], k))
+    group = unit_groups(spec, units)
+    host_of: Dict[str, str] = {}
+    hosts = {w[0] for w in workers}
+    for u in units:
+        for pattern, host in pins or []:
+            if fnmatch.fnmatch(u, pattern):
+                if host not in hosts:
+                    raise SystemExit(f"--pin {pattern}={host}: '{host}' is not one of the workers {sorted(hosts)}")
+                if host_of.setdefault(group[u], host) != host:
+                    raise SystemExit(f"--pin {pattern}={host}: {u} is tied to units pinned to "
+                                     f"'{host_of[group[u]]}' (derived units stay with their sources)")
+    for u in units:
+        slots = [k for k in range(len(workers)) if host_of.get(group[u]) in (None, workers[k][0])]
+        i = min(slots, key=lambda k: (loads[k] + unit_cost(spec, u) / workers[k][2], k))
         loads[i] += unit_cost(spec, u) / workers[i][2]
         assigned[i].append(u)
+        host_of.setdefault(group[u], workers[i][0])
     return {"spec": spec["name"], "slots": [
         {"host": h, "gpu": g, "speed": s, "est_load": round(loads[i], 3), "units": assigned[i]}
         for i, (h, g, s) in enumerate(workers)]}
+
+
+# --------------------------------------------------------------------------- GPUs
+def gpu_names() -> Dict[str, str]:
+    """{index: model name} of this host's GPUs; empty when nvidia-smi cannot be run."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return {a.strip(): b.strip() for a, b in (line.split(",", 1) for line in out.splitlines() if "," in line)}
+
+
+def check_gpus(spec: Dict, gpus: List[str], any_gpu: bool = False) -> None:
+    """Refuse GPUs of another model than the spec's ``gpu_name`` (a case-insensitive substring of
+    nvidia-smi's name): the campaign reports wall-clock times, which only compare on equal hardware."""
+    want = spec.get("gpu_name")
+    if not want or any_gpu:
+        return
+    names = gpu_names()
+    for g in dict.fromkeys(gpus):
+        name = names.get(str(g))
+        if name is None:
+            print(f"[campaign] warning: cannot read the model of GPU {g} (nvidia-smi); this campaign expects "
+                  f"'{want}'", flush=True)
+        elif str(want).lower() not in name.lower():
+            raise SystemExit(f"GPU {g} of this host is a '{name}', but this campaign runs on '{want}' only "
+                             "(gpu_name in the spec), so that wall-clock times are comparable. Use another "
+                             "machine, or pass --any-gpu to run anyway (then do not report these times).")
 
 
 # --------------------------------------------------------------------------- status
@@ -616,6 +689,9 @@ def main(argv=None):
 
     p = sub.add_parser("plan", help="static assignment of units to host GPUs")
     p.add_argument("--workers", nargs="+", required=True, metavar="HOST:GPUS[@SPEED]")
+    p.add_argument("--pin", action="append", metavar="GLOB=HOST",
+                   help="keep the matching units on that host, e.g. units whose partial results already are "
+                        "there: --pin 'sd15__ga__*=crai04' (repeatable)")
     p.add_argument("-o", "--out", default="plan.yaml")
 
     p = sub.add_parser("worker", help="run units on this host's GPUs")
@@ -627,6 +703,8 @@ def main(argv=None):
                    help="a claim without heartbeat for this long is taken over (default %(default)s)")
     p.add_argument("--retry-failed", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--any-gpu", action="store_true",
+                   help="run even if a GPU is not of the spec's gpu_name (its wall-clock times will not compare)")
 
     sub.add_parser("status", help="progress of every unit")
 
@@ -640,11 +718,22 @@ def main(argv=None):
         print(f"{len(units)} units -> {spec['_out'] / 'configs'}")
 
     elif args.cmd == "plan":
-        plan = make_plan(spec, parse_workers(args.workers), units)
+        finished = {u for u in units if Paths(spec, u).marker("batch.done").exists()}
+        pins = []
+        for item in args.pin or []:
+            pattern, _, host = item.rpartition("=")
+            if not pattern or not host:
+                raise SystemExit(f"bad --pin '{item}': expected GLOB=HOST")
+            pins.append((pattern, host))
+        plan = make_plan(spec, parse_workers(args.workers), [u for u in units if u not in finished], pins)
         plan["smoke"] = bool(args.smoke)
         Path(args.out).write_text(yaml.safe_dump(plan, sort_keys=False))
+        days = spec.get("cost_unit_days")
         for s in plan["slots"]:
-            print(f"{s['host']}:{s['gpu']} (x{s['speed']}) load {s['est_load']:.2f}: {len(s['units'])} units")
+            est = f" ~ {s['est_load'] * float(days):.0f} days" if days else ""
+            print(f"{s['host']}:{s['gpu']} (x{s['speed']}) load {s['est_load']:.2f}{est}: {len(s['units'])} units")
+        if finished:
+            print(f"{len(finished)} unit(s) already finished here: left out")
         print(f"plan -> {args.out}")
 
     elif args.cmd == "worker":
@@ -666,6 +755,7 @@ def main(argv=None):
             raise SystemExit("worker needs --gpus (dynamic) or --plan (static)")
         for u in units:  # validate everything before starting any GPU work
             write_configs(spec, u)
+        check_gpus(spec, [gpu for _, gpu, _ in slots], args.any_gpu)
         w.run(slots)
 
     elif args.cmd == "status":
