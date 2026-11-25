@@ -9,4 +9,5 @@ __pycache__/
 build/
 dist/
 
-configs/campaign
+# host-specific GPU assignment (scripts/campaign.py plan); the campaign specs are tracked
+configs/campaign/plan*.yaml

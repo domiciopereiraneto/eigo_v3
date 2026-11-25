@@ -31,6 +31,21 @@ Two ways to distribute the work
   ``@2.0`` marks a GPU twice as fast as the reference. A GPU listed twice (``0,0``) runs two units at
   once on it. A host may still use claims with a plan, so re-planning never double-runs a unit locally.
 
+Derived units
+-------------
+An optimizer entry of the spec may reuse another unit instead of running its own study:
+
+  tune_from: <optimizer key>      no ``tune`` stage: the batch uses the tuned parameters of
+                                  ``<model>__<that optimizer>__<metric>``
+  match_time_of: <optimizer key>  (needs ``tune_from``) the batch budget is not ``max_evaluations`` but the whole
+                                  generations that fit, on average, in the measured per-prompt search time of
+                                  ``<model>__<that optimizer>__<metric>`` (see ``time_matched_budget``)
+
+e.g. ``snes_ext: {name: snes, tune_from: snes, match_time_of: adamw240}``: SNES with the parameters tuned at the
+standard budget, run for as long as AdamW with 240 steps takes. A derived unit starts once the units it depends on
+are finished; a worker waits for them while they are running (or still to come in its own list) and otherwise leaves
+the derived unit for a later run. Its budget is computed once and then kept (``configs/<unit>/batch_tuned.yaml``).
+
 Useful options (before the subcommand): ``--only 'sdxl_turbo__*,*__hpsv2'`` (globs), ``--stage tune`` (tune everything
 first), ``--smoke`` (tiny trials/prompts into <output_dir>_smoke), ``--dry-run``, ``--retry-failed``.
 Stop with Ctrl-C (or kill the worker): running units are terminated and their claims released; a
@@ -81,9 +96,35 @@ def all_units(spec: Dict) -> List[str]:
     return [SEP.join((m, o, g)) for m in spec["models"] for o in spec["optimizers"] for g in spec["metrics"]]
 
 
-def unit_cost(spec: Dict, unit: str) -> float:
+def unit_opt(spec: Dict, unit: str) -> Dict:
+    """Optimizer entry of a unit, with the model's overrides (models.<m>.optimizer_overrides.<o>) merged in."""
     m, o, _ = unit.split(SEP)
-    return float(spec["models"][m].get("cost", 1.0)) * float(spec["optimizers"][o].get("cost", 1.0))
+    return _merge(spec["optimizers"][o], spec["models"][m].get("optimizer_overrides", {}).get(o, {}))
+
+
+def unit_cost(spec: Dict, unit: str) -> float:
+    m, _, _ = unit.split(SEP)
+    return float(spec["models"][m].get("cost", 1.0)) * float(unit_opt(spec, unit).get("cost", 1.0))
+
+
+def unit_deps(spec: Dict, unit: str) -> Dict[str, Optional[str]]:
+    """Units a derived unit depends on ("Derived units" in the module docstring); None where it has none."""
+    m, _, g = unit.split(SEP)
+    opt = unit_opt(spec, unit)
+    src, ref = opt.get("tune_from"), opt.get("match_time_of")
+    for key, name in (("tune_from", src), ("match_time_of", ref)):
+        if name is not None and name not in spec["optimizers"]:
+            raise SystemExit(f"{unit}: {key}: '{name}' is not an optimizer of this campaign")
+    if ref is not None and src is None:
+        raise SystemExit(f"{unit}: match_time_of needs tune_from (the unit whose time per generation is measured)")
+    if src is not None and spec["optimizers"][src].get("tune_from"):
+        raise SystemExit(f"{unit}: tune_from: '{src}' is itself a derived unit")
+    return {"tune_from": SEP.join((m, src, g)) if src else None,
+            "match_time_of": SEP.join((m, ref, g)) if ref else None}
+
+
+def is_derived(spec: Dict, unit: str) -> bool:
+    return unit_deps(spec, unit)["tune_from"] is not None
 
 
 def select_units(spec: Dict, only: Optional[List[str]]) -> List[str]:
@@ -92,7 +133,8 @@ def select_units(spec: Dict, only: Optional[List[str]]) -> List[str]:
         units = [u for u in units if any(fnmatch.fnmatch(u, pat) for pat in only)]
         if not units:
             raise SystemExit(f"--only {only} matches no unit")
-    return sorted(units, key=lambda u: (-unit_cost(spec, u), u))  # costliest first (LPT)
+    # costliest first (LPT); derived units last, after the units they depend on
+    return sorted(units, key=lambda u: (is_derived(spec, u), -unit_cost(spec, u), u))
 
 
 def _merge(a: Dict, b: Dict) -> Dict:
@@ -110,12 +152,15 @@ def _objectives(spec: Dict, guide: str, cross: bool) -> Dict:
     return {"normalization": spec.get("normalization", "zscore"), "items": items}
 
 
-def build_configs(spec: Dict, unit: str) -> Tuple[Dict, Dict]:
-    """(tune config, batch config without the tuned parameters) as plain dicts."""
+def build_configs(spec: Dict, unit: str) -> Tuple[Optional[Dict], Dict]:
+    """(tune config, batch config without the tuned parameters) as plain dicts.
+
+    The tune config is None for a derived unit (``tune_from``): it has no study of its own.
+    """
     m, o, g = unit.split(SEP)
     model, out = spec["models"][m], spec["_out"]
     # per-model optimizer overrides (models.<m>.optimizer_overrides.<o>), e.g. a different budget
-    opt = _merge(spec["optimizers"][o], model.get("optimizer_overrides", {}).get(o, {}))
+    opt = unit_opt(spec, unit)
     common = spec.get("common", {})
     base = {
         "experiment": _merge(common.get("experiment", {}), {"name": unit}),
@@ -126,6 +171,10 @@ def build_configs(spec: Dict, unit: str) -> Tuple[Dict, Dict]:
         "budget": {"max_evaluations": int(opt["max_evaluations"])},
         "dataset": copy.deepcopy(spec["evaluation_dataset"]),
     }
+    batch = _merge(base, {"experiment": {"output_dir": str(out / "drawbench")}})
+    batch["objectives"] = _objectives(spec, g, True)
+    if opt.get("tune_from") is not None:
+        return None, batch
     t = spec["tuning"]
     tune = _merge(base, {
         "experiment": {"output_dir": str(out / "tuning")},
@@ -136,8 +185,6 @@ def build_configs(spec: Dict, unit: str) -> Tuple[Dict, Dict]:
                    "search_space": copy.deepcopy(opt["search_space"])},
     })
     tune["objectives"] = _objectives(spec, g, bool(t.get("cross_evaluate", False)))
-    batch = _merge(base, {"experiment": {"output_dir": str(out / "drawbench")}})
-    batch["objectives"] = _objectives(spec, g, True)
     return tune, batch
 
 
@@ -161,31 +208,75 @@ class Paths:
 
 def write_configs(spec: Dict, unit: str, validate: bool = True) -> Paths:
     p = Paths(spec, unit)
+    unit_deps(spec, unit)  # reject a bad tune_from / match_time_of before any GPU work
     tune, batch = build_configs(spec, unit)
+    files = [(p.batch_cfg, batch)] + ([(p.tune_cfg, tune)] if tune is not None else [])
     if validate:  # strict keys / values, as eigo will see them
         from eigo.config import config_from_dict
-        config_from_dict(tune), config_from_dict(batch)
+        for _, data in files:
+            config_from_dict(data)
     p.cfg_dir.mkdir(parents=True, exist_ok=True)
-    for path, data in ((p.tune_cfg, tune), (p.batch_cfg, batch)):
+    for path, data in files:
         text = yaml.safe_dump(data, sort_keys=False)
         if not path.exists() or path.read_text() != text:
             path.write_text(text)
     return p
 
 
-def tuned_batch_config(p: Paths) -> Path:
+def tuned_batch_config(p: Paths, source: Optional[Paths] = None, budget: Optional[Dict] = None) -> Path:
+    """batch.yaml + the tuned parameters -> batch_tuned.yaml.
+
+    ``source``: unit whose study is used (a derived unit's ``tune_from``; default: the unit itself).
+    ``budget``: result of ``time_matched_budget`` replacing ``budget.max_evaluations``.
+    """
     from eigo.config import config_from_dict, set_by_path
 
-    best = json.loads((p.tune_dir / "best.json").read_text())
+    src = source or p
+    best = json.loads((src.tune_dir / "best.json").read_text())
     data = yaml.safe_load(p.batch_cfg.read_text())
     for path, value in best["params"].items():
         set_by_path(data, path, value)
+    of = "" if source is None else f" of {src.unit}"
+    header = f"# {p.unit}: tuned parameters from trial {best['trial']}{of} ({best['metric']} = {best['value']:.6g})\n"
+    if budget is not None:
+        data["budget"] = {"max_evaluations": int(budget["max_evaluations"])}
+        header += f"# budget: {budget['note']}\n"
     cfg = config_from_dict(data)
     text = cfg.to_yaml()
-    header = f"# {p.unit}: tuned parameters from trial {best['trial']} ({best['metric']} = {best['value']:.6g})\n"
     if not p.batch_tuned_cfg.exists() or p.batch_tuned_cfg.read_text() != header + text:
         p.batch_tuned_cfg.write_text(header + text)
     return p.batch_tuned_cfg
+
+
+def time_matched_budget(ref: Paths, src: Paths) -> Dict:
+    """Budget of a derived unit that should search for as long as the finished unit ``ref`` did.
+
+    ``src`` is the finished unit with the derived unit's optimiser and parameters (its ``tune_from``);
+    its batch gives the measured time per generation. The budget is the whole generations that fit in
+    the mean per-prompt search time of ``ref`` (rounded down, and never fewer than ``src`` used), so on
+    average the derived unit takes at most as long as ``ref``. Only runs that used their whole budget
+    are averaged (a run stopped early, e.g. by a non-finite gradient, is shorter than the budget it was
+    given). The times are wall-clock: measure both units on the same kind of GPU, one unit per GPU.
+    """
+    def full_runs(p: Paths) -> List[Dict]:
+        runs = [json.loads(f.read_text()) for f in sorted((p.batch_dir / "prompts").glob("*/summary.json"))]
+        if not runs:
+            raise RuntimeError(f"{p.unit}: no finished runs in {p.batch_dir}")
+        top = max(r["evaluations"] for r in runs)
+        return [r for r in runs if r["evaluations"] == top]
+
+    r, s = full_runs(ref), full_runs(src)
+    gens, evals = int(s[0]["generations"]), int(s[0]["evaluations"])
+    if gens < 1 or evals % gens or any(int(x["generations"]) != gens for x in s):
+        raise RuntimeError(f"{src.unit}: generations are not all the same size; cannot derive a budget from it")
+    per_gen = evals // gens
+    t_ref = sum(float(x["time"]["total_s"]) for x in r) / len(r)
+    t_gen = sum(float(x["time"]["total_s"]) for x in s) / len(s) / gens
+    n = max(gens, int(t_ref // t_gen))
+    note = (f"{n} generations x {per_gen} = {n * per_gen} evaluations = mean search time of {ref.unit} "
+            f"({t_ref:.1f} s, {len(r)} prompts) / mean time per generation of {src.unit} ({t_gen:.2f} s, "
+            f"{len(s)} prompts)")
+    return {"max_evaluations": n * per_gen, "generations": n, "t_ref_s": t_ref, "t_generation_s": t_gen, "note": note}
 
 
 # --------------------------------------------------------------------------- claims
@@ -243,6 +334,10 @@ class Stop(Exception):
     pass
 
 
+class NotReady(Exception):
+    """A derived unit whose source units are not finished yet."""
+
+
 class Worker:
     def __init__(self, spec: Dict, args):
         self.spec, self.args = spec, args
@@ -251,6 +346,8 @@ class Worker:
         self.procs: Dict[str, subprocess.Popen] = {}
         self.lock = threading.Lock()
         self.host = args.host or socket.gethostname().split(".")[0]
+        self.assigned: set = set()   # every unit in this worker's slots
+        self.processed: set = set()  # units a slot of this worker has already been through
 
     def log(self, slot: str, msg: str) -> None:
         print(f"[campaign {time.strftime('%H:%M:%S')}] [{slot}] {msg}", flush=True)
@@ -287,9 +384,12 @@ class Worker:
 
     def run_unit(self, slot: str, gpu: str, unit: str) -> None:
         p = write_configs(self.spec, unit)
+        deps = unit_deps(self.spec, unit)
+        src = Paths(self.spec, deps["tune_from"]) if deps["tune_from"] else None      # study to reuse
+        ref = Paths(self.spec, deps["match_time_of"]) if deps["match_time_of"] else None  # time to match
         py = [sys.executable, "-m", "eigo"]
         stages = ("tune", "batch") if self.args.stage == "all" else (self.args.stage,)
-        if "tune" in stages and not p.marker("tune.done").exists():
+        if src is None and "tune" in stages and not p.marker("tune.done").exists():
             self.log(slot, f"{unit}: tuning ({self.spec['tuning']['n_trials']} trials)")
             t0 = time.time()
             rc = self._run(slot, gpu, py + ["tune", "-c", str(p.tune_cfg), "-o", str(p.tune_dir)], p)
@@ -300,10 +400,22 @@ class Worker:
                     ck.unlink(missing_ok=True)
             p.marker("tune.done").write_text(f"{self.host} gpu {gpu} {time.time() - t0:.0f}s\n")
         if "batch" in stages and not p.marker("batch.done").exists():
-            if not p.marker("tune.done").exists():
+            if not (src or p).marker("tune.done").exists():
+                if src is not None:
+                    raise NotReady(f"{src.unit} is not tuned yet")
                 self.log(slot, f"{unit}: not tuned yet, skipping batch")
                 return
-            cfg = tuned_batch_config(p)
+            if ref is not None and p.batch_tuned_cfg.exists():
+                cfg = p.batch_tuned_cfg  # a time-matched budget is computed once, then kept
+            else:
+                budget = None
+                if ref is not None:
+                    missing = [q.unit for q in (ref, src) if not q.marker("batch.done").exists()]
+                    if missing:
+                        raise NotReady("the batch of " + " and ".join(missing) + " is not finished yet")
+                    budget = time_matched_budget(ref, src)
+                    self.log(slot, f"{unit}: budget {budget['note']}")
+                cfg = tuned_batch_config(p, src, budget)
             self.log(slot, f"{unit}: batch on {self.spec['evaluation_dataset']['name']}")
             t0 = time.time()
             rc = self._run(slot, gpu, py + ["batch", "-c", str(cfg), "-o", str(p.batch_dir)], p)
@@ -314,34 +426,97 @@ class Worker:
 
     def finished(self, p: Paths) -> bool:
         need = ("tune", "batch") if self.args.stage == "all" else (self.args.stage,)
+        if is_derived(self.spec, p.unit):  # no study of its own
+            need = tuple(s for s in need if s != "tune")
         return all(p.marker(f"{s}.done").exists() for s in need)
 
-    def slot_loop(self, slot: str, gpu: str, units: List[str]) -> None:
-        owner = f"{self.host} gpu {gpu} slot {slot} pid {os.getpid()}"
-        for unit in units:
-            if self.stop.is_set():
-                return
-            p = Paths(self.spec, unit)
+    def deps_state(self, unit: str) -> str:
+        """Source units of a derived unit: 'ready' (finished), 'waiting' (running, or still to come
+        in this worker) or 'blocked' (failed, or nobody is going to run them now)."""
+        deps = unit_deps(self.spec, unit)
+        need = []
+        if deps["tune_from"]:
+            need.append((Paths(self.spec, deps["tune_from"]), "batch.done" if deps["match_time_of"] else "tune.done"))
+        if deps["match_time_of"]:
+            need.append((Paths(self.spec, deps["match_time_of"]), "batch.done"))
+        pending = [q for q, marker in need if not q.marker(marker).exists()]
+        if not pending:
+            return "ready"
+        for q in pending:
+            if q.marker("failed").exists():
+                return "blocked"
+            with self.lock:
+                to_come = q.unit in self.assigned and q.unit not in self.processed
+            if not (Claims.owner(q) or to_come):
+                return "blocked"
+        return "waiting"
+
+    def _attempt(self, slot: str, gpu: str, unit: str, owner: str) -> str:
+        """Run one unit if it is free and not finished: done | failed | skipped | deferred | stop."""
+        p = Paths(self.spec, unit)
+        try:
             if self.finished(p) or (p.marker("failed").exists() and not self.args.retry_failed):
-                continue
+                return "skipped"
             if not self.claims.acquire(p, owner):
-                continue
+                return "skipped"
             try:
                 p.marker("failed").unlink(missing_ok=True)
                 self.run_unit(slot, gpu, unit)
+                return "done"
             except Stop:
                 self.log(slot, f"{unit}: interrupted (resumes on the next run)")
-                return
+                return "stop"
+            except NotReady as e:
+                self.log(slot, f"{unit}: deferred ({e})")
+                return "deferred"
             except Exception as e:  # keep the slot alive for the other units
                 self.log(slot, f"{unit}: FAILED: {e}")
                 p.state.mkdir(parents=True, exist_ok=True)
                 p.marker("failed").write_text(f"{owner}\n{e}\n")
+                return "failed"
             finally:
                 Claims.release(p)
+        finally:
+            with self.lock:
+                self.processed.add(unit)
+
+    def slot_loop(self, slot: str, gpu: str, units: List[str]) -> None:
+        owner = f"{self.host} gpu {gpu} slot {slot} pid {os.getpid()}"
+        deferred: List[str] = []
+        for unit in units:
+            if self.stop.is_set():
+                return
+            result = self._attempt(slot, gpu, unit, owner)
+            if result == "stop":
+                return
+            if result == "deferred":
+                deferred.append(unit)
+        # derived units whose source units were not finished: run them as those finish
+        while deferred and not self.stop.is_set():
+            states = {u: self.deps_state(u) for u in deferred}
+            ran = False
+            for u in [u for u in deferred if states[u] == "ready"]:
+                result = self._attempt(slot, gpu, u, owner)
+                if result == "stop":
+                    return
+                if result != "deferred":
+                    deferred.remove(u)
+                    ran = True
+            if ran:
+                continue
+            if not any(s == "waiting" for s in states.values()):
+                self.log(slot, "left for a later run (their source units are not finished and are not running): "
+                         + ", ".join(deferred))
+                break
+            if self.stop.wait(60):
+                return
         self.log(slot, "no more units")
 
     def run(self, slots: List[Tuple[str, str, List[str]]]) -> None:
         (self.spec["_out"] / "state").mkdir(parents=True, exist_ok=True)
+        # derived units last in every slot (stable: the plan's order is kept otherwise)
+        slots = [(slot, gpu, sorted(units, key=lambda u: is_derived(self.spec, u))) for slot, gpu, units in slots]
+        self.assigned = {u for _, _, units in slots for u in units}
         if self.args.dry_run:
             for slot, gpu, units in slots:
                 todo = [u for u in units if not self.finished(Paths(self.spec, u))]
@@ -405,8 +580,10 @@ def study_counts(db: Path) -> Dict[str, int]:
 
 def unit_status(spec: Dict, unit: str) -> Dict:
     p = Paths(spec, unit)
+    source = unit_deps(spec, unit)["tune_from"]  # a derived unit is "tuned" when its source unit is
     c = study_counts(p.tune_dir / "study.db")
-    trials = c.get("COMPLETE", 0) + c.get("PRUNED", 0)
+    trials = None if source else c.get("COMPLETE", 0) + c.get("PRUNED", 0)
+    tuned = (Paths(spec, source) if source else p).marker("tune.done")
     n_prompts = None
     if (p.batch_dir / "prompts.json").exists():
         n_prompts = len(json.loads((p.batch_dir / "prompts.json").read_text()))
@@ -417,12 +594,13 @@ def unit_status(spec: Dict, unit: str) -> Dict:
         state = "FAILED"
     elif Claims.owner(p):
         state = "running"
-    elif p.marker("tune.done").exists():
+    elif tuned.exists():
         state = "tuned"
     else:
         state = "pending"
     return {"unit": unit, "state": state, "trials": trials, "n_trials": spec["tuning"]["n_trials"],
-            "prompts": done_prompts, "n_prompts": n_prompts, "owner": Claims.owner(p) or ""}
+            "prompts": done_prompts, "n_prompts": n_prompts, "owner": Claims.owner(p) or "",
+            "source": source or ""}
 
 
 # --------------------------------------------------------------------------- CLI
@@ -495,8 +673,9 @@ def main(argv=None):
         width = max(len(r["unit"]) for r in rows)
         for r in rows:
             prompts = f"{r['prompts']}/{r['n_prompts']}" if r["n_prompts"] else f"{r['prompts']}/-"
-            print(f"{r['unit']:<{width}}  {r['state']:<8} trials {r['trials']:>3}/{r['n_trials']:<3} "
-                  f"prompts {prompts:<9} {r['owner']}")
+            trials = (f"trials {r['trials']:>3}/{r['n_trials']:<3}" if r["trials"] is not None
+                      else f"{'(' + r['source'].split(SEP)[1] + ')':<14}")  # derived: whose study it uses
+            print(f"{r['unit']:<{width}}  {r['state']:<8} {trials} prompts {prompts:<9} {r['owner']}")
         counts: Dict[str, int] = {}
         for r in rows:
             counts[r["state"]] = counts.get(r["state"], 0) + 1
